@@ -80,6 +80,15 @@ A target sequence is considered sufficiently specific only if no sequence in the
 - A melting temperature of 37C for both the left **and** right padlock arm regions (assumed to be necessary for a ligation event to occur)
 - No gaps or mismatches within 3bp of the ligation site.
 
+## Transcript Blacklist
+When using the Ensembl reference transcriptome, variants are normally kept or dropped based on GENCODE Basic annotation. Often, individual variants pass GENCODE checks, but still limit the size of the consensus sequence to something so small not enough probes can be generated. You can additionally exclude specific transcripts on a per-gene basis by setting `blacklist_variant_path` in `multi_padlock_design/config.py` to point to a YAML file. The file should map each gene symbol to a list of versioned Ensembl transcript IDs to exclude, e.g.:
+```yaml
+Khdrbs2: [ENSMUST00000185666.2]
+Pid1: [ENSMUST00000176720.2, ENSMUST00000177458.2]
+Pam: []
+```
+Genes not listed, or listed with an empty list, are unaffected. Leave `blacklist_variant_path` unset (or pointing to a nonexistent file) to disable this filtering entirely.
+
 ## Per-probe identifiers
 By default all padlocks for a gene share an identical backbone. Optionally, each padlock within a gene can carry a short, error-robust identifier inserted between the barcode and the downstream linker, so individual probes of the same gene can be distinguished in the readout. Enable it in `multi_padlock_design/config.py`:
 - `use_padlock_identifiers = True`
