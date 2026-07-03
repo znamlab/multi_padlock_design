@@ -7,6 +7,7 @@ import os
 import re
 
 import pandas as pd
+import yaml
 from Bio import SeqIO
 
 import multi_padlock_design.config as config
@@ -18,6 +19,7 @@ Acronyms = []
 Seq = []
 Headers = []
 Gencode = []
+Blacklist = {}
 
 
 def loaddb(species):
@@ -26,6 +28,7 @@ def loaddb(species):
     global Headers
     global Seq
     global Gencode
+    global Blacklist
 
     try:
         fastadir = os.path.join(config.BASE_DIR, config.reference_transcriptome)
@@ -78,6 +81,7 @@ def loaddb(species):
         with open(os.path.join(fastadir, species + ".selectedseqs.txt"), "r") as f:
             Seq = [line.rstrip("\n") for line in f]
         Gencode = load_gencode()
+        Blacklist = load_blacklist()
 
     except FileNotFoundError:
         print("Cannot load fasta database due to mismatch in species.")
@@ -101,8 +105,9 @@ def querygenes(genes, species):
 
     hits = []
     if config.reference_transcriptome == "ensembl":
-        print("filtering by GENCODE Basic annotation")
+        print("filtering by GENCODE Basic annotation and blacklist")
         for gene in genes:
+            orig_gene = gene
             if gene not in Acronyms:
                 translated_id = get_gene_synonyms(
                     config.species, gene
@@ -128,12 +133,20 @@ def querygenes(genes, species):
                 f"allowed variants: {allowed_variants},"
                 f" supporting evidence: {supporting_evidence} (1 is best)"
             )
+            # user-curated variants to exclude regardless of GENCODE annotation
+            blacklisted_variants = set(Blacklist.get(orig_gene, []))
+            if blacklisted_variants:
+                print(f"blacklisted variants for {orig_gene}: {blacklisted_variants}")
             # now form the list of all variants and provide a mask
             hit = [
                 c for c, header in enumerate(Headers) if ensembl_ID in header
             ]  # variant search now happens via ensembl ID
-            # filter hits by allowed variants
-            hit_masked = [(Headers[h].split()[0][1:] in allowed_variants) for h in hit]
+            # filter hits by allowed variants and remove blacklisted ones
+            hit_masked = [
+                (Headers[h].split()[0][1:] in allowed_variants)
+                and (Headers[h].split()[0][1:] not in blacklisted_variants)
+                for h in hit
+            ]
             # filter hits by allowed
             hits.append(hit)
 
@@ -197,6 +210,7 @@ def findseq(genes, hits, dirname):
             if (
                 config.reference_transcriptome == "ensembl"
             ):  # only keep variants that pass the GENCODE mask
+                # and have not been blacklisted by the user
                 hit = [h for i, h in enumerate(hit) if hitmask[i]]
                 if len(hit) == 1:
                     msa = []  # we CLUSTAL as a function of the filtered variants
@@ -307,6 +321,16 @@ def findseq(genes, hits, dirname):
     print("MSA finished across genes.")
 
     return headers, basepos, targets, msa, nocommon, variants
+
+
+def load_blacklist():
+    """Load user-curated per-gene transcript blacklist, if configured"""
+    path = getattr(config, "blacklist_variant_path", None)
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, "r") as f:
+        data = yaml.safe_load(f) or {}
+    return {gene: (variants or []) for gene, variants in data.items()}
 
 
 def load_gencode():

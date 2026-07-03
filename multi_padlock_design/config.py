@@ -88,3 +88,6 @@ probe_design_defaults = {
 # annotation_file = os.path.join(
 #    BASE_DIR, "olfr_annotations", "olfr_consensus_cds_3utr_annotations.csv"
 # )
+
+#variants to blacklist for probe design
+blacklist_variant_path = "/nemo/lab/znamenskiyp/home/shared/projects/colasa_MOs_panel/panels/MOs_v5_1/blacklisted_variants.yaml"
