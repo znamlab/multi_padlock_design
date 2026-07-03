@@ -3,7 +3,7 @@ import pandas as pd
 import numpy as np
 import random
 import itertools
-import lib.readblast as readblast  
+import multi_padlock_design.blast.readblast as readblast  
 import re
 import matplotlib.pyplot as plt
 
