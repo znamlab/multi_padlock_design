@@ -5,8 +5,10 @@ import os
 import random
 import time
 from itertools import product
+from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 BASE2INT = {"A": 0, "C": 1, "G": 2, "T": 3}
 INT2BASE = np.array(["A", "C", "G", "T"])
@@ -46,6 +48,160 @@ def base_pair_distance_table(
     dist_per_round = np.linalg.norm(diff, axis=-1)  # (n_rounds, 4, 4)
     return np.moveaxis(dist_per_round, 0, -1)  # (4, 4, n_rounds)
 
+
+def base_pair_cosine_distance_table(
+    fit_norm_a, n_rounds=None, base_order=FLUORESCENCE_BASE_ORDER, target_order=BASE2INT
+):
+    """
+    Precompute a per-round distance table from the cosine similarity between
+    every pair of bases' predicted fluorescence. Unlike base_pair_distance_table,
+    this expects fluorescence that has NOT been normalised across bases per
+    round (e.g. barcode_cluster_means_denoised.npy rather than the
+    "_normalised" variant), since each base's vector is unit-normalised here
+    before comparison.
+
+    Each pair's cosine similarity (dot product of the two fluorescence vectors
+    after scaling each to unit length) is converted to a distance via
+    1 - cosine_similarity, so -- like base_pair_distance_table -- larger
+    values mean more distinguishable bases, and the result is a drop-in
+    dist_table for weighted_hamming_vectorized/weighted_hamming_distance.
+
+    fit_norm_a: (n_total_rounds, n_bases, n_channels) predicted fluorescence
+                per base per round (not per-round-normalised).
+    n_rounds:   number of rounds to keep (defaults to all rounds in fit_norm_a).
+    base_order: the base<->index mapping used by fit_norm_a's base axis.
+    target_order: the base<->index mapping the returned table should be indexed
+                  with (defaults to BASE2INT).
+
+    Returns dist_table: (4, 4, n_rounds) array where dist_table[i, j, r] is
+    1 - cosine_similarity between base i and base j (indexed per
+    `target_order`) at round r.
+    """
+    if n_rounds is None:
+        n_rounds = fit_norm_a.shape[0]
+    fluor = fit_norm_a[:n_rounds]  # (n_rounds, n_bases, n_channels)
+
+    bases_sorted = sorted(target_order, key=target_order.get)
+    perm = [base_order.index(b) for b in bases_sorted]
+    fluor = fluor[:, perm, :]  # reindex base axis to match target_order
+
+    unit_fluor = fluor / np.linalg.norm(fluor, axis=-1, keepdims=True)  # (n_rounds, 4, n_channels)
+    prod = unit_fluor[:, :, None, :] * unit_fluor[:, None, :, :]  # (n_rounds, 4, 4, n_channels)
+    cosine_sim = prod.sum(axis=-1)  # (n_rounds, 4, 4)
+    cosine_dist_per_round = 1.0 - cosine_sim
+    return np.moveaxis(cosine_dist_per_round, 0, -1)  # (4, 4, n_rounds)
+
+
+def base_pair_omp_dot_table(
+    fit_norm_a, n_rounds=None, base_order=FLUORESCENCE_BASE_ORDER, target_order=BASE2INT
+):
+    """
+    Precompute the raw (unnormalised) per-round dot product between every pair
+    of bases' predicted fluorescence, for the "OMP distance" metric.
+
+    Unlike base_pair_cosine_distance_table, this does NOT unit-normalise each
+    base's fluorescence vector per round -- so it should be built from
+    unnormalised fluorescence (e.g. barcode_cluster_means_denoised.npy), and
+    magnitude differences across rounds (fluorescence decay) are preserved.
+
+    A barcode's full fluorescence "trace" is the concatenation of its
+    per-round vectors into one (n_rounds * n_channels)-D vector. Because dot
+    products and squared norms of concatenated vectors decompose into sums of
+    the per-piece dot products/squared norms (concatenation never mixes
+    components across pieces), the full-barcode dot product and squared norm
+    can both be recovered by summing this table's per-round entries:
+
+        A_full . B_full   = sum_r table[a_r, b_r, r]
+        ||A_full||^2       = sum_r table[a_r, a_r, r]   (diagonal lookup)
+
+    which is exactly what omp_vectorized/omp_distance do with this table.
+
+    fit_norm_a: (n_total_rounds, n_bases, n_channels) predicted fluorescence
+                per base per round (not per-round-normalised).
+    n_rounds:   number of rounds to keep (defaults to all rounds in fit_norm_a).
+    base_order: the base<->index mapping used by fit_norm_a's base axis.
+    target_order: the base<->index mapping the returned table should be indexed
+                  with (defaults to BASE2INT).
+
+    Returns dot_table: (4, 4, n_rounds) array where dot_table[i, j, r] is the
+    raw dot product between base i's and base j's fluorescence (indexed per
+    `target_order`) at round r.
+    """
+    if n_rounds is None:
+        n_rounds = fit_norm_a.shape[0]
+    fluor = fit_norm_a[:n_rounds]  # (n_rounds, n_bases, n_channels)
+
+    bases_sorted = sorted(target_order, key=target_order.get)
+    perm = [base_order.index(b) for b in bases_sorted]
+    fluor = fluor[:, perm, :]  # reindex base axis to match target_order
+
+    prod = fluor[:, :, None, :] * fluor[:, None, :, :]  # (n_rounds, 4, 4, n_channels)
+    dot_per_round = prod.sum(axis=-1)  # (n_rounds, 4, 4)
+    return np.moveaxis(dot_per_round, 0, -1)  # (4, 4, n_rounds)
+
+
+def _load_indexed_barcodes(path):
+    """Read a "index,barcode" (or plain one-barcode-per-line) txt file, as
+    written by weighted_barcode_script.run / barcode_script.py."""
+    with open(path) as f:
+        return [line.split(",")[-1].strip() for line in f if line.strip()]
+
+
+def panel_dir_to_csv(panel_dir, output_path=None):
+    """Build a barcode CSV (columns: barcode, is_7mer, gene, panel) from a
+    pipeline output directory, such as the "10-mer-weighted_panel_*"
+    directories written by weighted_barcode_script.run.
+
+    panel_dir is expected to contain exactly one "*barcodes_improved.txt" file
+    (the full codebook) and one "*subset_prefix*.txt" file (the codebook's
+    prefix-distinct subset). Barcodes in the subset get is_7mer=True; the
+    remaining codebook barcodes get is_7mer=False. gene and panel are left
+    empty for the caller to fill in.
+
+    output_path: where to write the CSV (defaults to "{panel_dir.name}.csv"
+    inside panel_dir).
+
+    Returns the written DataFrame.
+    """
+    panel_dir = Path(panel_dir)
+
+    improved_matches = list(panel_dir.glob("*barcodes_improved.txt"))
+    if len(improved_matches) != 1:
+        raise ValueError(
+            f"Expected exactly one '*barcodes_improved.txt' file in {panel_dir}, "
+            f"found {len(improved_matches)}"
+        )
+    subset_matches = list(panel_dir.glob("*subset_prefix*.txt"))
+    if len(subset_matches) != 1:
+        raise ValueError(
+            f"Expected exactly one '*subset_prefix*.txt' file in {panel_dir}, "
+            f"found {len(subset_matches)}"
+        )
+
+    all_barcodes = _load_indexed_barcodes(improved_matches[0])
+    subset_barcodes = _load_indexed_barcodes(subset_matches[0])
+    subset_set = set(subset_barcodes)
+    extra_barcodes = [b for b in all_barcodes if b not in subset_set]
+
+    barcodes = subset_barcodes + extra_barcodes
+    is_7mer = [True] * len(subset_barcodes) + [False] * len(extra_barcodes)
+
+    df = pd.DataFrame(
+        {
+            "barcode": barcodes,
+            "is_7mer": is_7mer,
+            "gene": [""] * len(barcodes),
+            "panel": [""] * len(barcodes),
+        }
+    )
+
+    if output_path is None:
+        output_path = panel_dir / f"{panel_dir.name}.csv"
+    df.to_csv(output_path, index=False)
+    print(f"Saved {len(df)} barcodes ({len(subset_barcodes)} is_7mer) to {output_path}")
+    return df
+
+
 # ---- Globals to avoid re-sending big data to workers ----
 _GLOBAL_ENCODED = None
 _GLOBAL_METRIC = "hamming"
@@ -78,13 +234,6 @@ def hamming_vectorized(X, y):
     return (X != y).sum(axis=-1)
 
 
-def hamming_dists_to_one(X: np.ndarray, y: np.ndarray) -> np.ndarray:
-    # X: (m, n), y: (n,)
-    if X.size == 0:
-        return np.empty((0,), dtype=np.int32)
-    return hamming_vectorized(X, y)
-
-
 def hamming_distance(a: np.ndarray, b: np.ndarray) -> int:
     return np.count_nonzero(a != b)
 
@@ -99,12 +248,6 @@ def weighted_hamming_vectorized(X, y, dist_table=None):
     return dist_table[X, y, positions].sum(axis=-1)
 
 
-def weighted_hamming_dists_to_one(X: np.ndarray, y: np.ndarray, dist_table=None) -> np.ndarray:
-    if X.size == 0:
-        return np.empty((0,), dtype=np.float64)
-    return weighted_hamming_vectorized(X, y, dist_table)
-
-
 def weighted_hamming_distance(a: np.ndarray, b: np.ndarray, dist_table=None) -> float:
     if dist_table is None:
         raise ValueError("weighted_hamming_distance requires a dist_table")
@@ -112,22 +255,60 @@ def weighted_hamming_distance(a: np.ndarray, b: np.ndarray, dist_table=None) -> 
     return dist_table[a, b, positions].sum()
 
 
+def omp_vectorized(X, y, dist_table=None):
+    """OMP distance: 1 - cosine_similarity between two barcodes' full
+    concatenated (n_positions * n_channels)-D fluorescence traces, computed
+    without ever building those traces -- see base_pair_omp_dot_table for the
+    per-round-dot-product decomposition this relies on.
+
+    dist_table here is a *dot* table (see base_pair_omp_dot_table), not a
+    distance table like weighted_hamming_vectorized expects."""
+    if dist_table is None:
+        raise ValueError("omp_vectorized requires a dist_table")
+    positions = np.arange(X.shape[-1])
+    num = dist_table[X, y, positions].sum(axis=-1)  # (m,) full-barcode dot products
+    norm_X = np.sqrt(dist_table[X, X, positions].sum(axis=-1))  # (m,) full-barcode norms
+    norm_y = np.sqrt(dist_table[y, y, positions].sum())  # scalar
+    cosine_similarity = num / (norm_X * norm_y)
+    return 1.0 - cosine_similarity
+
+
+def omp_distance(a: np.ndarray, b: np.ndarray, dist_table=None) -> float:
+    if dist_table is None:
+        raise ValueError("omp_distance requires a dist_table")
+    positions = np.arange(len(a))
+    num = dist_table[a, b, positions].sum()
+    norm_a = np.sqrt(dist_table[a, a, positions].sum())
+    norm_b = np.sqrt(dist_table[b, b, positions].sum())
+    cosine_similarity = num / (norm_a * norm_b)
+    return 1.0 - cosine_similarity
+
+
 def get_distance_fns(metric="hamming", dist_table=None):
     """Return (pairwise_fn, vectorized_fn) for the chosen metric.
 
-    metric: "hamming" or "weighted_hamming". "weighted_hamming" requires
-    dist_table, a (4, 4, n_positions) array indexed with BASE2INT base indices
-    (see barcode_distances.ipynb for how to build one from predicted
-    per-round fluorescence).
+    metric: "hamming", "weighted_hamming", "cosine_similarity", or "omp".
+    All but "hamming" require dist_table, a (4, 4, n_positions) array indexed
+    with BASE2INT base indices -- see base_pair_distance_table (Euclidean,
+    for "weighted_hamming"), base_pair_cosine_distance_table (for
+    "cosine_similarity"), and base_pair_omp_dot_table (for "omp") for how to
+    build one from predicted per-round fluorescence.
     """
     if metric == "hamming":
         return hamming_distance, hamming_vectorized
-    if metric == "weighted_hamming":
+    if metric in ("weighted_hamming", "cosine_similarity"):
         if dist_table is None:
-            raise ValueError("metric='weighted_hamming' requires a dist_table")
+            raise ValueError(f"metric={metric!r} requires a dist_table")
         return (
             lambda a, b: weighted_hamming_distance(a, b, dist_table),
             lambda X, y: weighted_hamming_vectorized(X, y, dist_table),
+        )
+    if metric == "omp":
+        if dist_table is None:
+            raise ValueError("metric='omp' requires a dist_table")
+        return (
+            lambda a, b: omp_distance(a, b, dist_table),
+            lambda X, y: omp_vectorized(X, y, dist_table),
         )
     raise ValueError(f"Unknown metric: {metric!r}")
 
@@ -182,6 +363,42 @@ def greedy_once(candidates, d, metric="hamming", dist_table=None):
         if all(pairwise_fn(cand, c) >= d for c in chosen):
             chosen.append(cand)
     return chosen
+
+
+def farthest_first_once(encoded, d, metric="hamming", dist_table=None, start_idx=0):
+    """Farthest-first selection that enforces pairwise distance >= d.
+
+    Unlike greedy_once (which accepts candidates in whatever order they're
+    given/shuffled), this starts from `start_idx` and repeatedly adds the
+    remaining candidate with the largest minimum distance to the chosen set,
+    stopping once that maximum distance drops below d. This tends to spread
+    the chosen set out more evenly than a single random-order pass.
+
+    encoded: (m, n) array of already base-encoded candidates (see encode_list).
+    Returns a list of encoded rows (same convention as greedy_once).
+    """
+    _, vectorized_fn = get_distance_fns(metric, dist_table)
+    encoded = np.asarray(encoded)
+    n = len(encoded)
+    if n == 0:
+        return []
+
+    chosen_idx = [start_idx]
+    available = np.ones(n, dtype=bool)
+    available[start_idx] = False
+    min_dists = vectorized_fn(encoded, encoded[start_idx]).astype(np.float64)
+
+    while available.any():
+        candidate_dists = np.where(available, min_dists, -np.inf)
+        idx = int(np.argmax(candidate_dists))
+        if candidate_dists[idx] < d:
+            break
+        chosen_idx.append(idx)
+        available[idx] = False
+        new_dists = vectorized_fn(encoded, encoded[idx]).astype(np.float64)
+        min_dists = np.minimum(min_dists, new_dists)
+
+    return [encoded[i] for i in chosen_idx]
 
 
 def multi_restart_greedy(
@@ -347,51 +564,96 @@ def local_improvement_fast(
     return chosen
 
 
-def worker_local_improvement(args):
-    chosen, candidates, d, max_passes, seed, metric, dist_table = args
+# ---- Greedy/farthest-first selection + swap refinement, randomized restarts ----
+def _worker_selection_refine(args):
+    """One restart: build an initial set (ordered greedy or farthest-first),
+    then run swap-based local refinement. Runs in a worker process that
+    already has _GLOBAL_ENCODED/_GLOBAL_METRIC/_GLOBAL_DIST_TABLE set via
+    _init_candidates."""
+    d, seed, method, max_passes = args
+    print(f"Worker starting seed {seed} method={method}")
+    pairwise_fn, _ = get_distance_fns(_GLOBAL_METRIC, _GLOBAL_DIST_TABLE)
     rng = random.Random(seed)
-    # shuffle candidates independently for each worker
-    shuffled_candidates = list(candidates)
-    rng.shuffle(shuffled_candidates)
-    improved = local_improvement_fast(
-        list(chosen),
-        shuffled_candidates,
+    n = len(_GLOBAL_ENCODED)
+
+    if method == "min_distance_greedy":
+        idxs = list(range(n))
+        rng.shuffle(idxs)
+        chosen = []
+        for i in idxs:
+            cand = _GLOBAL_ENCODED[i]
+            if all(pairwise_fn(cand, c) >= d for c in chosen):
+                chosen.append(cand)
+    elif method == "farthest_first_greedy":
+        chosen = farthest_first_once(
+            _GLOBAL_ENCODED,
+            d,
+            metric=_GLOBAL_METRIC,
+            dist_table=_GLOBAL_DIST_TABLE,
+            start_idx=rng.randrange(n),
+        )
+    else:
+        raise ValueError(f"Unknown method: {method!r}")
+
+    chosen_str = [decode_arr(c) for c in chosen]
+    candidates_str = [decode_arr(c) for c in _GLOBAL_ENCODED]
+    refined = local_improvement_fast(
+        chosen_str,
+        candidates_str,
         d,
         max_passes=max_passes,
-        metric=metric,
-        dist_table=dist_table,
+        metric=_GLOBAL_METRIC,
+        dist_table=_GLOBAL_DIST_TABLE,
     )
-    return improved
+    return len(refined), refined
 
 
-def parallel_local_improvement(
-    chosen,
+def parallel_selection_with_refinement(
     candidates,
     d,
+    method="min_distance_greedy",
+    restarts=20,
     max_passes=3,
-    processes=4,
     base_seed=123,
     metric="hamming",
     dist_table=None,
+    processes=None,
 ):
+    """Randomized-restart driver for the greedy-selection pipeline: build an
+    initial set per restart (min_distance_greedy = shuffled ordered greedy,
+    farthest_first_greedy = farthest-first traversal), refine it with
+    swap-based local_improvement_fast, and keep the largest result.
+
+    Returns (best_decoded_list, distribution_of_sizes).
     """
-    Run local_improvement_fast in parallel with multiple random shuffles of candidates.
-    Returns the best improved set (largest size).
-    """
-    seeds = [base_seed + i for i in range(processes)]
-    worker_args = [
-        (chosen, candidates, d, max_passes, seed, metric, dist_table)
-        for seed in seeds
-    ]
+    encoded = encode_list(candidates)
+    encoded = [encoded[i] for i in range(len(encoded))]
 
-    with mp.get_context("spawn").Pool(processes=processes) as pool:
-        results = pool.map(worker_local_improvement, worker_args)
+    slurm_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", "0")) or os.cpu_count() or 1
+    pool_size = min(restarts, processes or slurm_cpus)
 
-    # pick the largest improved set
-    best = max(results, key=len)
-    distribution = [len(result) for result in results]
+    seeds = [base_seed + i for i in range(restarts)]
+    worker_args = [(d, s, method, max_passes) for s in seeds]
 
-    return best, distribution
+    t0 = time.time()
+    print(f"{method}: {restarts} restarts (pool={pool_size})")
+
+    with mp.get_context("fork").Pool(
+        processes=pool_size,
+        initializer=_init_candidates,
+        initargs=(encoded, metric, dist_table),
+        maxtasksperchild=1,
+    ) as pool:
+        results = pool.map(_worker_selection_refine, worker_args)
+
+    lengths = [r[0] for r in results]
+    best_len, best_choice = max(results, key=lambda x: x[0])
+    mean_len = sum(lengths) / len(lengths)
+    print(
+        "Finished in %.2fs. Best=%s, mean=%.1f" % (time.time() - t0, best_len, mean_len)
+    )
+
+    return best_choice, lengths
 
 
 # parallelization
@@ -448,6 +710,8 @@ def local_improve_simple_fast(
     metric="hamming",
     dist_table=None,
     prefix_dist_table=None,
+    log_dir=None,
+    log_every=500,
 ):
     """
     Modifies all_code (10-mers) by random insertions or 1-for-1 swaps.
@@ -458,9 +722,19 @@ def local_improve_simple_fast(
     For metric="weighted_hamming", dist_table scores the full-length code
     and prefix_dist_table (restricted to the first prefix_len positions)
     scores the prefix subset; both are required in that case.
+
+    If log_dir is given, the panel size (len(all_code)) is appended to
+    "{log_dir}/panel_size_progress_seed{seed}.txt" right after the initial
+    subset is built and then every log_every iterations -- one file per seed,
+    so concurrent workers with different seeds don't collide.
     """
     _, vectorized_fn = get_distance_fns(metric, dist_table)
     rng = random.Random(seed)
+
+    log_path = None
+    if log_dir is not None:
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, f"panel_size_progress_seed{seed}.txt")
 
     # prepare candidate pool if constrained
     cand_pool = None
@@ -483,9 +757,17 @@ def local_improve_simple_fast(
     )
     cur_score = alpha * len(subset) + len(all_code)
 
+    if log_path is not None:
+        with open(log_path, "w") as log_f:
+            log_f.write(f"0,{len(all_code)}\n")
+
     seen = set()
 
     for _ in range(iters):
+        if log_path is not None and _ > 0 and _ % log_every == 0:
+            with open(log_path, "a") as log_f:
+                log_f.write(f"{_},{len(all_code)}\n")
+
         # --- candidate proposal ---
         if constraints:
             s = rng.choice(cand_pool)
@@ -564,6 +846,7 @@ def worker_run(args_tuple):
         metric,
         dist_table,
         prefix_dist_table,
+        log_dir,
     ) = args_tuple
 
     # Avoid OpenMP/MKL oversubscription inside workers (one thread per proc)
@@ -583,6 +866,7 @@ def worker_run(args_tuple):
         metric=metric,
         dist_table=dist_table,
         prefix_dist_table=prefix_dist_table,
+        log_dir=log_dir,
     )
     return (final_score, improved_all, improved_subset, seed)
 
@@ -644,6 +928,30 @@ def main():
         help="Treat input as CSV; otherwise read one sequence per line "
         "(or id,seq per line and take the second field).",
     )
+    ap.add_argument(
+        "--method",
+        choices=["hillclimb", "min_distance_greedy", "farthest_first_greedy"],
+        default="hillclimb",
+        help="Optimization strategy. 'hillclimb' (default) is the existing "
+        "random insertion/swap hill-climbing pipeline. 'min_distance_greedy' "
+        "and 'farthest_first_greedy' instead build an initial set (shuffled "
+        "ordered greedy, or farthest-first traversal, respectively) enforcing "
+        "pairwise distance >= --d-global, apply swap-based local refinement, "
+        "and repeat over --restarts randomized restarts, keeping the largest set.",
+    )
+    ap.add_argument(
+        "--restarts",
+        type=int,
+        default=20,
+        help="Randomized restarts for --method min_distance_greedy/farthest_first_greedy.",
+    )
+    ap.add_argument(
+        "--max-passes",
+        type=int,
+        default=3,
+        help="Max local-refinement passes per restart for --method "
+        "min_distance_greedy/farthest_first_greedy.",
+    )
     args = ap.parse_args()
 
     # Load initial all_code
@@ -688,6 +996,41 @@ def main():
     # Prepare output dir
     os.makedirs(args.outdir, exist_ok=True)
 
+    if args.method in ("min_distance_greedy", "farthest_first_greedy"):
+        best_choice, distribution = parallel_selection_with_refinement(
+            all_code,
+            d=args.d_global,
+            method=args.method,
+            restarts=args.restarts,
+            max_passes=args.max_passes,
+            base_seed=args.base_seed,
+            metric="hamming",
+            dist_table=None,
+            processes=args.processes,
+        )
+
+        selected_path = os.path.join(
+            args.outdir,
+            f"{len(best_choice)}_d{args.d_global}_{args.method}_barcodes.txt",
+        )
+        summary_path = os.path.join(args.outdir, "summary.txt")
+
+        with open(selected_path, "w") as f:
+            for i, code in enumerate(best_choice):
+                f.write(f"{i},{code}\n")
+
+        with open(summary_path, "w") as f:
+            f.write(f"Method: {args.method}\n")
+            f.write(f"Restarts: {args.restarts}\n")
+            f.write(f"Selected |set|: {len(best_choice)}\n")
+            f.write(f"Distribution across restarts: {distribution}\n")
+            f.write(f"d_global: {args.d_global}, max_passes: {args.max_passes}\n")
+
+        print("Saved:")
+        print("  Selected set:", selected_path)
+        print("  Summary:     ", summary_path)
+        return
+
     # Build worker argument tuples
     seeds = [args.base_seed + i for i in range(args.processes)]
     worker_args = [
@@ -702,6 +1045,7 @@ def main():
             "hamming",
             None,
             None,
+            args.outdir,
         )
         for seed in seeds
     ]

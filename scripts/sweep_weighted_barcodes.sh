@@ -5,7 +5,7 @@
 #SBATCH --time=8:00:00
 #SBATCH --mem=16G
 #SBATCH --partition=ncpu
-#SBATCH --array=3-5
+#SBATCH --array=1-9
 #SBATCH --output=%x_%A_%a.out
 
 set -euo pipefail
@@ -27,9 +27,11 @@ echo "Node: $(hostname)"
 echo "python: $PYTHON"
 "$PYTHON" -c "import multi_padlock_design; print('multi_padlock_design:', multi_padlock_design.__file__)"
 
-D_GLOBAL=$SLURM_ARRAY_TASK_ID
-D_PREFIX=$((D_GLOBAL - 1))
+# bash's $(( )) is integer-only, so use awk for the /10 and -0.1 float math
+D_GLOBAL=$(awk "BEGIN{print ($SLURM_ARRAY_TASK_ID/100)+0.2}")
+D_PREFIX=$(awk "BEGIN{print $D_GLOBAL-0.1}")
 
 "$PYTHON" multi_padlock_design/barcodes/weighted_barcode_script.py \
   --d-global "$D_GLOBAL" \
-  --d-prefix "$D_PREFIX"
+  --d-prefix "$D_PREFIX" \
+  --metric "omp"
