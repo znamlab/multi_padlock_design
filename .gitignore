@@ -15,3 +15,5 @@ config.py
 /ensembl
 /*.egg-info/
 *.out
+scratch.sh
+10-mer*
