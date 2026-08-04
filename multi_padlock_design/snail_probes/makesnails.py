@@ -196,10 +196,10 @@ class snailmaker():
     def __init__(self,
                  outdir,
                  panel_name,
-                 hyb_genes,
-                 hyb_probes_path,
-                 barcode_csv_path,
-                 probefile = "3.AllSpecificTargets_*.csv",
+                barcode_csv_path,
+                 hyb_genes = None,
+                 hyb_probes_path = None,
+                 probefile = "6.ProbesRandomSubset*.csv",
                  plot_report = True,
                  min_probes = 4,
                  sequencing_primer = 'GTCGGACTGTAGAACTCT'
@@ -227,12 +227,18 @@ class snailmaker():
         if min_probes > 4:
             raise ValueError("min_probes cannot exceed 4: probes are UMI-tagged with a single base (A/T/C/G)")
 
-        self.hyb_genes = hyb_genes
+   
         self.plot_report = plot_report
         self.min_probes = min_probes
         self.sequencing_primer = sequencing_primer
         self.big_df = self.read_candidates(outdir, panel_name, probefile)
-        self.hyb_probes = pd.read_csv(hyb_probes_path)
+        self.hyb_genes = hyb_genes
+
+        if hyb_genes is not None:
+            self.hyb_probes = pd.read_csv(hyb_probes_path)
+        else:
+            self.hyb_probes = hyb_probes_path
+
         self.barcode_csv_path = barcode_csv_path
         self.figures = []
         self.dropped_genes = []
@@ -437,9 +443,15 @@ class snailmaker():
                 subset_probes.loc[padlock, 'extra_redundancy'] = self.extra_redundancy.loc[gene].values[0]
                 subset_probes.loc[padlock, 'target_seq'] = revcomp(subset_probes.loc[padlock, 'target'][0:22])
 
-                if subset_probes.loc[padlock, 'hyb']: #readout by hyb
-                    subset_probes.loc[padlock, 'hyb_sequence'] = revcomp(self.hyb_probes[self.hyb_probes['SNAIL TARG']==gene]['SEQ'].values[0].split('/')[2])
-                else: #readout by seq
+
+                if self.hyb_probes is not None:
+                    if subset_probes.loc[padlock, 'hyb']: #readout by hyb
+                        subset_probes.loc[padlock, 'hyb_sequence'] = revcomp(self.hyb_probes[self.hyb_probes['SNAIL TARG']==gene]['SEQ'].values[0].split('/')[2])
+                    else: #readout by seq
+                        subset_probes.loc[padlock, 'barcode'] = self.gene_dict[self.gene_dict['genes']==gene]['barcodes'].values[0]
+                        subset_probes.loc[padlock, 'is_7_mer'] = self.gene_dict[self.gene_dict['genes']==gene]['is_7_mer'].values[0]
+                        subset_probes.loc[padlock, 'UMI'] = UMI[pair-1]
+                else: #no hyb probes
                     subset_probes.loc[padlock, 'barcode'] = self.gene_dict[self.gene_dict['genes']==gene]['barcodes'].values[0]
                     subset_probes.loc[padlock, 'is_7_mer'] = self.gene_dict[self.gene_dict['genes']==gene]['is_7_mer'].values[0]
                     subset_probes.loc[padlock, 'UMI'] = UMI[pair-1]
@@ -454,18 +466,29 @@ class snailmaker():
                 def access(field, kind = 'padlock', reference = {'padlock':padlock, 'primer':primer}, subset_probes = subset_probes):
                     id = reference[kind]
                     return str(subset_probes.loc[id, field])
+                if self.hyb_genes is not None: #interrogate hybridization
+                    if subset_probes.loc[padlock, 'hyb']: #read out by hybridization
+                        pad_sequence = access('overlap_5_seq') + access('target_seq') + access('hyb_sequence') + access('extra_redundancy')[0:2] + access('overlap_3_seq') #ensure RCA optimal length
+                        subset_probes.loc[padlock, 'full_sequence'] = pad_sequence
+                        subset_probes.loc[padlock, 'length'] = len(pad_sequence)
 
-                if subset_probes.loc[padlock, 'hyb']: #read out by hybridization
-                    pad_sequence = access('overlap_5_seq') + access('target_seq') + access('hyb_sequence') + access('extra_redundancy')[0:2] + access('overlap_3_seq') #ensure RCA optimal length
-                    subset_probes.loc[padlock, 'full_sequence'] = pad_sequence
-                    subset_probes.loc[padlock, 'length'] = len(pad_sequence)
+                        prim_sequence = access('target_seq', 'primer') + access('overlap_sequence', 'primer')
+                        subset_probes.loc[primer, 'full_sequence'] = prim_sequence
+                        subset_probes.loc[primer, 'length'] = len(prim_sequence)
 
-                    prim_sequence = access('target_seq', 'primer') + access('overlap_sequence', 'primer')
-                    subset_probes.loc[primer, 'full_sequence'] = prim_sequence
-                    subset_probes.loc[primer, 'length'] = len(prim_sequence)
+                        continue
+                    else: #read out by sequencing
 
-                    continue
-                else: #read out by sequencing
+                        #padlocks
+                        pad_sequence = access('overlap_5_seq') + access('target_seq') + access('sequencing_primer') + access('barcode') + access('UMI') + access('extra_redundancy') + access('overlap_3_seq')
+                        subset_probes.loc[padlock, 'full_sequence'] = pad_sequence
+                        subset_probes.loc[padlock, 'length'] = len(pad_sequence)
+
+                        #primers
+                        prim_sequence = access('target_seq', 'primer') + access('overlap_sequence', 'primer')
+                        subset_probes.loc[primer, 'full_sequence'] = prim_sequence
+                        subset_probes.loc[primer, 'length'] = len(prim_sequence)
+                else: #there are only sequencing probes
 
                     #padlocks
                     pad_sequence = access('overlap_5_seq') + access('target_seq') + access('sequencing_primer') + access('barcode') + access('UMI') + access('extra_redundancy') + access('overlap_3_seq')
@@ -512,16 +535,26 @@ class snailmaker():
         n_barcodes = len(self.gene_dict)
         n_7mers = int(self.gene_dict['is_7_mer'].sum())
 
-        lines = [
-            f"Number of genes: {len(self.genes)}",
-            f"Genes: {', '.join(self.genes)}",
-            f"Number of hyb probes: {len(self.hyb_probes)}",
-            f"Genes with hyb probes: {', '.join(self.hyb_genes)}",
-            f"Number of barcodes: {n_barcodes}",
-            f"Number of 7-mers within the barcodes: {n_7mers}",
-            f"Number of dropped genes: {len(self.dropped_genes)}",
-            f"DROPPED GENES: {', '.join(self.dropped_genes)}",
-        ]
+        if self.hyb_genes is not None:
+            lines = [
+                f"Number of genes: {len(self.genes)}",
+                f"Genes: {', '.join(self.genes)}",
+                f"Number of hyb probes: {len(self.hyb_probes)}",
+                f"Genes with hyb probes: {', '.join(self.hyb_genes)}",
+                f"Number of barcodes: {n_barcodes}",
+                f"Number of 7-mers within the barcodes: {n_7mers}",
+                f"Number of dropped genes: {len(self.dropped_genes)}",
+                f"DROPPED GENES: {', '.join(self.dropped_genes)}",
+            ]
+        else:
+            lines = [
+                f"Number of genes: {len(self.genes)}",
+                f"Genes: {', '.join(self.genes)}",
+                f"Number of barcodes: {n_barcodes}",
+                f"Number of 7-mers within the barcodes: {n_7mers}",
+                f"Number of dropped genes: {len(self.dropped_genes)}",
+                f"DROPPED GENES: {', '.join(self.dropped_genes)}",
+            ]
 
         with open(out_path, 'w') as f:
             f.write('\n'.join(lines) + '\n')
@@ -577,13 +610,18 @@ class snailmaker():
             'target': np.zeros(len(probes)),
         })
         self.probes_df.set_index('probe_id', inplace=True)
-        self.probes_df['hyb'] = [gene in self.hyb_genes for gene in self.probes_df['gene']]
+        if self.hyb_genes is not None:
+            self.probes_df['hyb'] = [gene in self.hyb_genes for gene in self.probes_df['gene']]
 
         # Assign targets to padlocks and primers
         self.assign_targets()
 
         # Assign barcodes to genes
-        barcode_genes = [gene for gene in self.genes if gene not in self.hyb_genes]
+        if self.hyb_genes is not None:
+            barcode_genes = [gene for gene in self.genes if gene not in self.hyb_genes]
+        else:
+            barcode_genes = [gene for gene in self.genes]
+
         self.barcode_df = get_barcodes(self.barcode_csv_path, gene_number=len(barcode_genes))
 
         self.gene_dict = pd.DataFrame({'genes': barcode_genes, 'barcodes': self.barcode_df['barcode'].values, 'is_7_mer': self.barcode_df['is_7mer'].values})
