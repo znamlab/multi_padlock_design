@@ -117,10 +117,14 @@ def querygenes(genes, species):
                     continue
                 else:
                     gene = translated_id
-            # get ensembl ID
-            ensembl_ID = [
-                get_ensembl_id(header) for header in Headers if gene in header
-            ][0]
+            # get ensembl ID: exact match on gene symbol (Acronyms is index-aligned
+            # with Headers), not a substring search, which can match unrelated
+            # genes whose symbol contains this one (e.g. "Sst" in "Ssty2")
+            ensembl_ID = next(
+                get_ensembl_id(header)
+                for i, header in enumerate(Headers)
+                if Acronyms[i] == gene
+            )
             print(f"Querying for {ensembl_ID}")
             # filter by Gencode basic annotation
             allowed_variants = Gencode[Gencode["gene_id"] == ensembl_ID][
@@ -139,8 +143,10 @@ def querygenes(genes, species):
                 print(f"blacklisted variants for {orig_gene}: {blacklisted_variants}")
             # now form the list of all variants and provide a mask
             hit = [
-                c for c, header in enumerate(Headers) if ensembl_ID in header
-            ]  # variant search now happens via ensembl ID
+                c
+                for c, header in enumerate(Headers)
+                if get_ensembl_id(header) == ensembl_ID
+            ]  # variant search now happens via exact ensembl ID match, not substring
             # filter hits by allowed variants and remove blacklisted ones
             hit_masked = [
                 (Headers[h].split()[0][1:] in allowed_variants)
