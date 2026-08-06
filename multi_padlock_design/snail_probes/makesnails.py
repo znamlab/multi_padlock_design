@@ -14,19 +14,20 @@ def revcomp(seq):
     complement = str.maketrans('ATCG', 'TAGC')
     return seq.translate(complement)[::-1]
 
-def read_candidates(outdir, panel_name, probefile = "3.AllSpecificTargets_*.csv"):
+def read_candidates(targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.csv"):
     """
     Read and concatenate all "3.AllSpecificTargets_*.csv" files from subdirectories of the given panel directory.
     
     Args:
-        outdir (Path): Base output directory containing the panel subdirectory.
+        targetsdir (Path): Directory containing target sequences.
         panel_name (str): Name of the panel subdirectory.
+        probefile (str): Pattern for identifying target files.
 
     Returns:
         pd.DataFrame: Concatenated dataframe with columns ['target', 'Tm', 'startpos', 'gene'].
     """
     all_dfs = []
-    panel_dir = outdir / panel_name
+    panel_dir = targetsdir / panel_name
 
     # Loop over subdirectories
     for subdir in panel_dir.iterdir():
@@ -160,14 +161,19 @@ def count_diff(seq1, seq2):
     """Count the number of mismatched positions between two equal-length sequences."""
     return sum(base1 != base2 for base1, base2 in zip(seq1, seq2))
 
-def get_barcodes(csv_path, gene_number=None, indices=None):
+def get_barcodes(csv_path, gene_number=None, indices=None, barcode_type=None):
     """
     Read a barcodes csv (columns: barcode, is_7mer, gene, panel).
 
     If indices is given, return that subset of rows.
     Otherwise, return the first gene_number unused (gene is empty) rows.
     """
+
+    #TODO: add barcode_type filtering here if needed
     df = pd.read_csv(csv_path)
+
+    if barcode_type == 'hamming_threshold_omp':
+        df = df[df['is_omp_far_subset'] == True]
 
     if indices is not None:
         return df.loc[indices]
@@ -194,9 +200,11 @@ class snailmaker():
     """
 
     def __init__(self,
+                 targetsdir,
                  outdir,
                  panel_name,
-                barcode_csv_path,
+                 barcode_csv_path,
+                 barcode_type = 'hamming_threshold_omp',
                  hyb_genes = None,
                  hyb_probes_path = None,
                  probefile = "6.ProbesRandomSubset*.csv",
@@ -206,9 +214,11 @@ class snailmaker():
                  ):
         """
         Args:
+            targetsdir (Path): Directory containing target sequences.
             outdir (Path): Base output directory containing the panel subdirectory.
             panel_name (str): Name of the panel subdirectory (holds one
                 subdirectory of BLAST output per gene).
+            barcode_type (str): Type of barcode in the list.
             hyb_genes (list[str]): Genes to be read out by a fixed hybridization
                 probe (from hyb_probes_path) rather than a sequencing barcode.
             hyb_probes_path (str | Path): CSV of available hybridization probes
@@ -231,7 +241,8 @@ class snailmaker():
         self.plot_report = plot_report
         self.min_probes = min_probes
         self.sequencing_primer = sequencing_primer
-        self.big_df = self.read_candidates(outdir, panel_name, probefile)
+        self.targetsdir = targetsdir
+        self.big_df = self.read_candidates(targetsdir, panel_name, probefile)
         self.hyb_genes = hyb_genes
 
         if hyb_genes is not None:
@@ -240,14 +251,16 @@ class snailmaker():
             self.hyb_probes = hyb_probes_path
 
         self.barcode_csv_path = barcode_csv_path
+        self.barcode_type = barcode_type
         self.figures = []
         self.dropped_genes = []
         self.outdir = Path(outdir) / panel_name
+        self.outdir.mkdir(parents=True, exist_ok=True)
         self.panel_name = panel_name
 
-    def read_candidates(self, outdir, panel_name, probefile = "3.AllSpecificTargets_*.csv"):
+    def read_candidates(self, targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.csv"):
         """Instance wrapper around the module-level read_candidates (see its docstring)."""
-        return read_candidates(outdir, panel_name, probefile)
+        return read_candidates(targetsdir, panel_name, probefile)
 
     def probes_per_gene(self):
         """
@@ -622,9 +635,16 @@ class snailmaker():
         else:
             barcode_genes = [gene for gene in self.genes]
 
-        self.barcode_df = get_barcodes(self.barcode_csv_path, gene_number=len(barcode_genes))
+        self.barcode_df = get_barcodes(self.barcode_csv_path, gene_number=len(barcode_genes), barcode_type = self.barcode_type)
 
-        self.gene_dict = pd.DataFrame({'genes': barcode_genes, 'barcodes': self.barcode_df['barcode'].values, 'is_7_mer': self.barcode_df['is_7mer'].values})
+        if self.barcode_type == 'hamming_threshold_omp':
+            self.gene_dict = pd.DataFrame({'genes': barcode_genes, 
+                                           'barcodes': self.barcode_df['barcode'].values, 
+                                           'is_7_mer': self.barcode_df['is_7mer'].values, 
+                                           'omp_distance_to_nearest_neighbour_subset': self.barcode_df['omp_distance_to_nearest_neighbour_subset'].values, 
+                                           'is_omp_far_subset': self.barcode_df['is_omp_far_subset'].values})
+        else:
+            self.gene_dict = pd.DataFrame({'genes': barcode_genes, 'barcodes': self.barcode_df['barcode'].values, 'is_7_mer': self.barcode_df['is_7mer'].values})
 
         # Generate extra redundancy barcodes for all genes
         self.extra_redundancy = self.generate_extra_redundancy()
