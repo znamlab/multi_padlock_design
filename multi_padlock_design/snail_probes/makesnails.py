@@ -285,7 +285,7 @@ class snailmaker():
         ax.set_title("Target Counts per Gene Acronym")
         fig.tight_layout()
 
-        self.figures.append(fig)
+        self.figures.append(('probes_per_gene', fig))
         return fig
 
     def show_figures(self):
@@ -293,9 +293,20 @@ class snailmaker():
         if not self.plot_report:
             return
 
-        for fig in self.figures:
+        for name, fig in self.figures:
             plt.figure(fig.number)
             plt.show()
+
+    def save_figures(self, outdir):
+        """Save every figure in self.figures to outdir/<name>.png."""
+        panel_dir = Path(outdir)
+        panel_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths = []
+        for name, fig in self.figures:
+            out_path = panel_dir / f"{name}.png"
+            fig.savefig(out_path, dpi=150, bbox_inches='tight')
+            saved_paths.append(out_path)
+        return saved_paths
 
     def choose_targets(self, gene, n_probes=None):
         """
@@ -585,8 +596,9 @@ class snailmaker():
           5. Assign sequencing barcodes to non-hyb genes (gene_dict).
           6. Generate per-gene extra-redundancy barcodes.
           7. Assemble the final oligo sequences (assemble_probes).
-          8. Save probes_df.csv, assigned_barcodes.csv, and summary.txt to
-             self.outdir, then display any collected figures.
+          8. Save probes_df.csv, assigned_barcodes.csv, summary.txt, and any
+             collected figures (as PNGs) to self.outdir, then display the
+             figures.
 
         Returns:
             pd.DataFrame: The final assembled self.probes_df.
@@ -652,10 +664,11 @@ class snailmaker():
         # Assemble the final probe sequences
         self.probes_df = self.assemble_probes()
 
-        # Save the probes dataframe, assigned barcodes, and summary
+        # Save the probes dataframe, assigned barcodes, summary, and figures
         self.save_probes(self.outdir)
         self.save_assigned_barcodes(self.outdir)
         self.write_summary(self.outdir)
+        self.save_figures(self.outdir)
         self.show_figures()
 
         return self.probes_df
