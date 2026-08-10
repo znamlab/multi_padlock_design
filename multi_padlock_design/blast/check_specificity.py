@@ -1,5 +1,31 @@
 #!/usr/bin/env python3
-"""Check BLAST specificity of unique probe targets against the transcriptome."""
+"""Check BLAST specificity of unique probe targets against the transcriptome.
+
+Judges each off-target BLAST hit by predicted melting temperature (Tm), not
+a blanket %identity/length filter, so a hit only counts against a probe if
+it could plausibly out-compete the real target for binding. The arm
+geometry and combination rule depend on the probe chemistry:
+
+BARseq (standard ligated padlock probes): the probe is one continuous
+40bp-target duplex, ligated at a single junction in the middle
+(arm_len + 1). A gap or mismatch within 3bp of that junction blocks
+ligation there regardless of how well the rest of the probe binds, so that
+hit isn't a threat (the same shortcut readblast.readblastout takes). Both
+halves have to bind simultaneously for ligation to happen, so a hit is only
+dangerous if *every* arm it covers clears the Tm cutoff.
+
+STARBARseq (SNAIL/STARmap probes): there is no ligation at the target
+site. Per multi_padlock_design.snail_probes.makesnails.assemble_probes, the
+padlock and primer are two separate oligos that each independently
+hybridize to their own stretch of the same 40bp target --
+target_seq = revcomp(target[0:22]) for the padlock and
+revcomp(target[23:]) for the primer, with the base at position 23 left
+deliberately unpaired (a 1-base gap between the two arms). Because the two
+oligos act independently, a junction-adjacent mismatch doesn't protect
+against anything, and either arm alone binding an off-target stably enough
+is already a real risk -- a hit is dangerous if *at least one* arm clears
+the Tm cutoff.
+"""
 import argparse
 import re
 import shutil
@@ -14,12 +40,21 @@ try:
 except ModuleNotFoundError:
     from multi_padlock_design import config
 
+from multi_padlock_design.blast.readblast import (
+    calc_tm_NN,
+    fill_gaps,
+    has_gap_or_mismatch,
+    split_arms,
+)
+
 BLAST_COLUMNS = [
     "qseqid", "sseqid", "pident", "length", "mismatch", "gapopen",
     "qstart", "qend", "sstart", "send", "evalue", "bitscore", "qseq", "sseq",
 ]
 
 GENE_SYMBOL_RE = re.compile(r"gene_symbol:(\S+)")
+
+MODES = ("BARseq", "STARBARseq")
 
 
 def _find_blastn():
@@ -51,25 +86,105 @@ def build_transcript_to_gene(cdna_fasta):
     return mapping
 
 
+def split_snail_arms(query, subject, qstart, padlock_len=22):
+    """
+    Split an aligned BLAST query/subject pair into the SNAIL padlock arm
+    (target positions 1..padlock_len) and primer arm (positions
+    padlock_len + 2 .. end), discarding the 1-base gap between them
+    (position padlock_len + 1) -- mirroring
+    snail_probes.makesnails.assemble_probes, which builds
+    target_seq = revcomp(target[0:padlock_len]) for the padlock and
+    revcomp(target[padlock_len + 1:]) for the primer.
+
+    query/subject are the aligned (possibly gapped) strings from one BLAST
+    hit; qstart is the 1-based position of query[0] in the original probe
+    target.
+
+    Returns (padlock_query, padlock_subject, primer_query, primer_subject).
+    """
+    gap_pos = padlock_len + 1
+    padlock_q, padlock_s, primer_q, primer_s = [], [], [], []
+    pos = qstart
+    for q, s in zip(query, subject):
+        if pos <= padlock_len:
+            padlock_q.append(q)
+            padlock_s.append(s)
+        elif pos > gap_pos:
+            primer_q.append(q)
+            primer_s.append(s)
+        # pos == gap_pos: the intentional 1-base gap -- not part of either arm
+        if q != "-":
+            pos += 1
+    return "".join(padlock_q), "".join(padlock_s), "".join(primer_q), "".join(primer_s)
+
+
+def _arm_tm(q_seg, s_seg):
+    """Tm of one arm, or None if the alignment barely touches it."""
+    q_seg, s_seg = q_seg.strip(), s_seg.strip()
+    if len(q_seg) < 2:
+        return None
+    q_seg, s_seg = fill_gaps(q_seg, s_seg)
+    return calc_tm_NN(seq=q_seg, cseq=s_seg)
+
+
+def hit_is_dangerous(qseq, sseq, qstart, mode, tm_cutoff, ligation_site=None, padlock_len=22):
+    """
+    Decide whether one BLAST hit is a plausible off-target binding risk.
+
+    qseq/sseq are the aligned (possibly gapped) query/subject substrings
+    from this BLAST hit; qstart is where that alignment begins in the
+    original probe target (BLAST's 1-based qstart column).
+
+    mode == "BARseq": split at the ligation junction (split_arms using
+    ligation_site) and require ALL arms the alignment covers to clear
+    tm_cutoff (min) -- both halves must bind simultaneously for ligation.
+    A gap/mismatch within 3bp of ligation_site short-circuits this to
+    "not dangerous", matching readblast.readblastout.
+
+    mode == "STARBARseq": split into the SNAIL padlock/primer arms
+    (split_snail_arms using padlock_len) and require ANY arm the alignment
+    covers to clear tm_cutoff (max) -- the two oligos bind independently,
+    so either one alone is a risk.
+    """
+    if mode == "BARseq":
+        if has_gap_or_mismatch(qseq, sseq, ligation_site, qstart):
+            return False
+        q_left, q_right, s_left, s_right = split_arms(qseq, sseq, ligation_site, qstart)
+        segments = ((q_left, s_left), (q_right, s_right))
+        combine = min
+    else:
+        padlock_q, padlock_s, primer_q, primer_s = split_snail_arms(
+            qseq, sseq, qstart, padlock_len
+        )
+        segments = ((padlock_q, padlock_s), (primer_q, primer_s))
+        combine = max
+
+    tms = [tm for tm in (_arm_tm(q, s) for q, s in segments) if tm is not None]
+    if not tms:
+        # Alignment doesn't cover enough of either arm to say anything --
+        # can't call it a stable competing duplex.
+        return False
+
+    return combine(tms) >= tm_cutoff
+
+
 def check_specificity(
     probes_csv, out_csv=None, limit=None, keep_tmp=False,
-    min_pident=90.0, min_length_frac=0.75,
+    mode="BARseq", arm_len=None, padlock_len=22, tm_cutoff=37.0,
 ):
     """
     For every unique target sequence in probes_csv, BLAST it against the
-    configured transcriptome and record whether every meaningful hit maps
-    back to the probe's own gene (via config.cdna_file's `gene_symbol:`
-    headers).
-
-    With -word_size 7, blastn also reports short, low-quality local
-    alignments (a handful of bases at borderline identity) alongside the
-    real hit for a 40bp target; these are noise, not off-targets, so hits
-    are first filtered to pident >= min_pident and length >= min_length_frac
-    * len(target) before checking which gene(s) they belong to.
+    configured transcriptome and record whether any off-target hit (a hit
+    to a gene other than the probe's own, per config.cdna_file's
+    `gene_symbol:` headers) is a real competing risk under the Tm-based
+    model for the given probe chemistry (see hit_is_dangerous).
 
     Writes a (gene, target, specificity) CSV to out_csv and returns it as a
     DataFrame.
     """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+
     probes_csv = Path(probes_csv)
     probes_df = pd.read_csv(probes_csv)
 
@@ -83,9 +198,10 @@ def check_specificity(
 
     if out_csv is None:
         suffix = f"_test{limit}" if limit is not None else ""
-        out_csv = probes_csv.parent / f"specificity{suffix}.csv"
+        out_csv = probes_csv.parent / f"specificity_{mode.lower()}{suffix}.csv"
     out_csv = Path(out_csv)
 
+    print(f"Mode: {mode} (tm_cutoff={tm_cutoff})")
     print(f"Building transcript->gene map from {config.cdna_file}")
     transcript_to_gene = build_transcript_to_gene(config.cdna_file)
 
@@ -130,11 +246,9 @@ def check_specificity(
         else:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    target_len_by_query = {
-        str(idx): len(target) for idx, target in zip(unique_df.index, unique_df["target"])
-    }
-    min_length = hits["qseqid"].map(target_len_by_query) * min_length_frac
-    hits = hits[(hits["pident"] >= min_pident) & (hits["length"] >= min_length)]
+    # Any hit at all counts as "found" for the no-hits warning below, even
+    # before we know which gene it belongs to.
+    hit_queries = set(hits["qseqid"])
 
     hits["hit_gene"] = hits["sseqid"].map(transcript_to_gene)
     unmapped = hits[hits["hit_gene"].isna()]
@@ -143,18 +257,42 @@ def check_specificity(
             f"Warning: {unmapped['sseqid'].nunique()} BLAST subject id(s) not found "
             f"in cdna_file headers, e.g. {unmapped['sseqid'].unique()[:5].tolist()}"
         )
+    hits = hits[hits["hit_gene"].notna()]
 
-    hits_by_query = hits.groupby("qseqid")["hit_gene"].apply(set)
+    target_len_by_query = {
+        str(idx): len(target) for idx, target in zip(unique_df.index, unique_df["target"])
+    }
+    target_gene_by_query = {
+        str(idx): gene for idx, gene in zip(unique_df.index, unique_df["gene"])
+    }
+
+    # Same-gene hits are the intended target, never a specificity risk --
+    # only score hits to a different gene against the Tm model.
+    hits["own_gene"] = hits["qseqid"].map(target_gene_by_query)
+    offtarget_hits = hits[hits["hit_gene"] != hits["own_gene"]]
+
+    dangerous_queries = set()
+    for row in offtarget_hits.itertuples():
+        if mode == "BARseq":
+            target_len = target_len_by_query[row.qseqid]
+            arm = arm_len if arm_len is not None else target_len // 2
+            ligation_site = arm + 1
+        else:
+            ligation_site = None
+        if hit_is_dangerous(
+            row.qseq, row.sseq, row.qstart, mode, tm_cutoff,
+            ligation_site=ligation_site, padlock_len=padlock_len,
+        ):
+            dangerous_queries.add(row.qseqid)
 
     specificity = []
     for idx, gene in zip(unique_df.index, unique_df["gene"]):
-        hit_genes = hits_by_query.get(str(idx), set())
-        hit_genes.discard(None)
-        if not hit_genes:
+        qid = str(idx)
+        if qid not in hit_queries:
             print(f"Warning: no BLAST hits for {gene} ({unique_df.loc[idx, 'target']})")
             specificity.append(False)
         else:
-            specificity.append(hit_genes == {gene})
+            specificity.append(qid not in dangerous_queries)
 
     result = unique_df.copy()
     result["specificity"] = specificity
@@ -167,11 +305,26 @@ def check_specificity(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Check probe target specificity via BLAST.")
+    ap = argparse.ArgumentParser(
+        description="Check probe target specificity via BLAST, using a Tm-based model matched to the probe chemistry."
+    )
     ap.add_argument("probes_csv", help="Path to a probes_df.csv (needs 'gene' and 'target' columns).")
     ap.add_argument(
+        "--mode", choices=MODES, required=True,
+        help=(
+            "Probe chemistry. 'BARseq': ligated padlock probes, split at the "
+            "middle ligation junction -- a junction-adjacent mismatch blocks an "
+            "off-target on its own, and otherwise BOTH arms must clear the Tm "
+            "cutoff to count as dangerous. 'STARBARseq': SNAIL/STARmap "
+            "padlock+primer pairs with no ligation at the target site, split "
+            "per makesnails.py's target[0:padlock_len] / target[padlock_len+1:] "
+            "geometry -- EITHER arm alone clearing the Tm cutoff counts as "
+            "dangerous, since the two oligos hybridize independently."
+        ),
+    )
+    ap.add_argument(
         "--out", default=None,
-        help="Output CSV path (default: <probes_csv dir>/specificity.csv).",
+        help="Output CSV path (default: <probes_csv dir>/specificity_<mode>.csv).",
     )
     ap.add_argument(
         "--limit", type=int, default=None,
@@ -182,18 +335,27 @@ def main():
         help="Don't delete the temp BLAST working folder.",
     )
     ap.add_argument(
-        "--min-pident", type=float, default=90.0,
-        help="Minimum %% identity for a BLAST hit to count (default: 90).",
+        "--arm-len", type=int, default=None,
+        help="BARseq mode only: padlock arm length in nt, split at arm_len + 1 "
+        "(default: half the target length).",
     )
     ap.add_argument(
-        "--min-length-frac", type=float, default=0.75,
-        help="Minimum hit length, as a fraction of the target length, to count (default: 0.75).",
+        "--padlock-len", type=int, default=22,
+        help="STARBARseq mode only: length of the padlock's target-binding arm "
+        "(target[0:padlock_len]); the primer arm is target[padlock_len + 1:], "
+        "leaving a 1-base gap, matching makesnails.assemble_probes (default: 22).",
+    )
+    ap.add_argument(
+        "--tm-cutoff", type=float, default=37.0,
+        help="Minimum predicted duplex Tm in deg C for an arm to be considered "
+        "stable enough to bind (default: 37).",
     )
     args = ap.parse_args()
 
     check_specificity(
         args.probes_csv, out_csv=args.out, limit=args.limit, keep_tmp=args.keep_tmp,
-        min_pident=args.min_pident, min_length_frac=args.min_length_frac,
+        mode=args.mode, arm_len=args.arm_len, padlock_len=args.padlock_len,
+        tm_cutoff=args.tm_cutoff,
     )
 
 
