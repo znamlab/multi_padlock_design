@@ -22,9 +22,12 @@ target_seq = revcomp(target[0:22]) for the padlock and
 revcomp(target[23:]) for the primer, with the base at position 23 left
 deliberately unpaired (a 1-base gap between the two arms). Because the two
 oligos act independently, a junction-adjacent mismatch doesn't protect
-against anything, and either arm alone binding an off-target stably enough
-is already a real risk -- a hit is dangerous if *at least one* arm clears
-the Tm cutoff.
+against anything and is not checked. Both oligos still have to be bound for
+a hit to produce signal (the padlock circularizes on the primer's overlap
+and the primer seeds the RCA), so a hit is dangerous only if *both* arms
+clear the Tm cutoff. These arms are DNA on RNA, so they are scored with
+RNA/DNA nearest-neighbour values under config.snail_tm_conditions, unlike
+BARseq's DNA/DNA duplex.
 """
 import argparse
 import re
@@ -41,9 +44,11 @@ except ModuleNotFoundError:
     from multi_padlock_design import config
 
 from multi_padlock_design.blast.readblast import (
+    MODES,
     calc_tm_NN,
     fill_gaps,
     has_gap_or_mismatch,
+    snail_hit_is_dangerous,
     split_arms,
 )
 
@@ -53,8 +58,6 @@ BLAST_COLUMNS = [
 ]
 
 GENE_SYMBOL_RE = re.compile(r"gene_symbol:(\S+)")
-
-MODES = ("BARseq", "STARBARseq")
 
 
 def _find_blastn():
@@ -86,38 +89,6 @@ def build_transcript_to_gene(cdna_fasta):
     return mapping
 
 
-def split_snail_arms(query, subject, qstart, padlock_len=22):
-    """
-    Split an aligned BLAST query/subject pair into the SNAIL padlock arm
-    (target positions 1..padlock_len) and primer arm (positions
-    padlock_len + 2 .. end), discarding the 1-base gap between them
-    (position padlock_len + 1) -- mirroring
-    snail_probes.makesnails.assemble_probes, which builds
-    target_seq = revcomp(target[0:padlock_len]) for the padlock and
-    revcomp(target[padlock_len + 1:]) for the primer.
-
-    query/subject are the aligned (possibly gapped) strings from one BLAST
-    hit; qstart is the 1-based position of query[0] in the original probe
-    target.
-
-    Returns (padlock_query, padlock_subject, primer_query, primer_subject).
-    """
-    gap_pos = padlock_len + 1
-    padlock_q, padlock_s, primer_q, primer_s = [], [], [], []
-    pos = qstart
-    for q, s in zip(query, subject):
-        if pos <= padlock_len:
-            padlock_q.append(q)
-            padlock_s.append(s)
-        elif pos > gap_pos:
-            primer_q.append(q)
-            primer_s.append(s)
-        # pos == gap_pos: the intentional 1-base gap -- not part of either arm
-        if q != "-":
-            pos += 1
-    return "".join(padlock_q), "".join(padlock_s), "".join(primer_q), "".join(primer_s)
-
-
 def _arm_tm(q_seg, s_seg):
     """Tm of one arm, or None if the alignment barely touches it."""
     q_seg, s_seg = q_seg.strip(), s_seg.strip()
@@ -127,7 +98,16 @@ def _arm_tm(q_seg, s_seg):
     return calc_tm_NN(seq=q_seg, cseq=s_seg)
 
 
-def hit_is_dangerous(qseq, sseq, qstart, mode, tm_cutoff, ligation_site=None, padlock_len=22):
+def hit_is_dangerous(
+    qseq,
+    sseq,
+    qstart,
+    mode,
+    tm_cutoff,
+    ligation_site=None,
+    padlock_len=22,
+    tm_cutoff_primer=None,
+):
     """
     Decide whether one BLAST hit is a plausible off-target binding risk.
 
@@ -139,25 +119,30 @@ def hit_is_dangerous(qseq, sseq, qstart, mode, tm_cutoff, ligation_site=None, pa
     ligation_site) and require ALL arms the alignment covers to clear
     tm_cutoff (min) -- both halves must bind simultaneously for ligation.
     A gap/mismatch within 3bp of ligation_site short-circuits this to
-    "not dangerous", matching readblast.readblastout.
+    "not dangerous", matching readblast.readblastout. DNA/DNA duplex.
 
-    mode == "STARBARseq": split into the SNAIL padlock/primer arms
-    (split_snail_arms using padlock_len) and require ANY arm the alignment
-    covers to clear tm_cutoff (max) -- the two oligos bind independently,
-    so either one alone is a risk.
+    mode == "STARBARseq": delegates to readblast.snail_hit_is_dangerous --
+    split into the SNAIL padlock/primer arms and require BOTH to clear
+    their cutoff (tm_cutoff for the padlock, tm_cutoff_primer for the
+    primer, defaulting to tm_cutoff), scored as a DNA/RNA hybrid. The two
+    oligos bind independently but both are needed for signal.
     """
-    if mode == "BARseq":
-        if has_gap_or_mismatch(qseq, sseq, ligation_site, qstart):
-            return False
-        q_left, q_right, s_left, s_right = split_arms(qseq, sseq, ligation_site, qstart)
-        segments = ((q_left, s_left), (q_right, s_right))
-        combine = min
-    else:
-        padlock_q, padlock_s, primer_q, primer_s = split_snail_arms(
-            qseq, sseq, qstart, padlock_len
+    if mode == "STARBARseq":
+        return snail_hit_is_dangerous(
+            qseq,
+            sseq,
+            qstart,
+            padlock_len=padlock_len,
+            tm_cutoff_padlock=tm_cutoff,
+            tm_cutoff_primer=(
+                tm_cutoff if tm_cutoff_primer is None else tm_cutoff_primer
+            ),
         )
-        segments = ((padlock_q, padlock_s), (primer_q, primer_s))
-        combine = max
+
+    if has_gap_or_mismatch(qseq, sseq, ligation_site, qstart):
+        return False
+    q_left, q_right, s_left, s_right = split_arms(qseq, sseq, ligation_site, qstart)
+    segments = ((q_left, s_left), (q_right, s_right))
 
     tms = [tm for tm in (_arm_tm(q, s) for q, s in segments) if tm is not None]
     if not tms:
@@ -165,12 +150,13 @@ def hit_is_dangerous(qseq, sseq, qstart, mode, tm_cutoff, ligation_site=None, pa
         # can't call it a stable competing duplex.
         return False
 
-    return combine(tms) >= tm_cutoff
+    return min(tms) >= tm_cutoff
 
 
 def check_specificity(
     probes_csv, out_csv=None, limit=None, keep_tmp=False,
     mode="BARseq", arm_len=None, padlock_len=22, tm_cutoff=37.0,
+    tm_cutoff_primer=None,
 ):
     """
     For every unique target sequence in probes_csv, BLAST it against the
@@ -282,6 +268,7 @@ def check_specificity(
         if hit_is_dangerous(
             row.qseq, row.sseq, row.qstart, mode, tm_cutoff,
             ligation_site=ligation_site, padlock_len=padlock_len,
+            tm_cutoff_primer=tm_cutoff_primer,
         ):
             dangerous_queries.add(row.qseqid)
 
@@ -318,8 +305,9 @@ def main():
             "cutoff to count as dangerous. 'STARBARseq': SNAIL/STARmap "
             "padlock+primer pairs with no ligation at the target site, split "
             "per makesnails.py's target[0:padlock_len] / target[padlock_len+1:] "
-            "geometry -- EITHER arm alone clearing the Tm cutoff counts as "
-            "dangerous, since the two oligos hybridize independently."
+            "geometry and scored as DNA/RNA -- the junction is not checked, and "
+            "BOTH arms must clear their Tm cutoff to count as dangerous, since "
+            "both oligos have to be bound to produce signal."
         ),
     )
     ap.add_argument(
@@ -350,12 +338,17 @@ def main():
         help="Minimum predicted duplex Tm in deg C for an arm to be considered "
         "stable enough to bind (default: 37).",
     )
+    ap.add_argument(
+        "--tm-cutoff-primer", type=float, default=None,
+        help="STARBARseq mode only: separate cutoff for the (shorter) primer "
+        "arm (default: same as --tm-cutoff).",
+    )
     args = ap.parse_args()
 
     check_specificity(
         args.probes_csv, out_csv=args.out, limit=args.limit, keep_tmp=args.keep_tmp,
         mode=args.mode, arm_len=args.arm_len, padlock_len=args.padlock_len,
-        tm_cutoff=args.tm_cutoff,
+        tm_cutoff=args.tm_cutoff, tm_cutoff_primer=args.tm_cutoff_primer,
     )
 
 

@@ -12,8 +12,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 split_input = REPO_ROOT / "output"
 
 # Directory that stores per-job probe design outputs
-# probe_output_root = Path("/nemo/lab/znamenskiyp/scratch")
-probe_output_root = REPO_ROOT / "output"
+probe_output_root = Path("/nemo/lab/znamenskiyp/scratch")
+#probe_output_root = REPO_ROOT / "output"
 
 # maximum number of processes for parallel ClustalW
 max_MSA_processes = 32
@@ -57,6 +57,44 @@ blast_db_file = os.path.join(
 binding_regions = ["CDS", "3'UTR"]
 # Use melting temperature for BLAST specificity checking
 specificity_by_tm = True
+
+# Probe chemistry. This selects the model used to judge BLAST hits:
+#   "BARseq"     - one padlock, ligated on the target at the middle junction.
+#                  DNA/DNA duplex; a hit is only a risk if both arms bind AND
+#                  the junction is clean enough to ligate.
+#   "STARBARseq" - SNAIL/STARmap padlock + primer. Two DNA oligos hybridizing
+#                  independently to an RNA target, no ligation on the target,
+#                  so a hit is a risk only if both oligos could bind at once.
+mode = "STARBARseq"
+
+# --- STARBARseq (SNAIL) specificity model ---------------------------------
+# Arm geometry, mirroring snail_probes.makesnails.assemble_probes:
+#   padlock target_seq = revcomp(target[0:snail_padlock_len])
+#   primer  target_seq = revcomp(target[snail_padlock_len + snail_arm_gap:])
+# i.e. the padlock binds the first snail_padlock_len bases of the target, the
+# primer binds the rest, and the bases in between are deliberately unpaired.
+snail_padlock_len = 22
+snail_arm_gap = 1
+# An off-target hit only produces signal if BOTH oligos bind, so it counts as
+# dangerous only when both arms clear their cutoff. Hybridization is done at
+# 40 C, so an arm below these cutoffs is under half duplexed and cannot compete.
+snail_tm_cutoff_padlock = 37.0
+snail_tm_cutoff_primer = 37.0
+# Hybridization conditions for the DNA(probe)/RNA(target) melting temperature.
+# Concentrations in mM except dnac1/dnac2 (nM, individual oligo) and fmd
+# (formamide, % v/v). Note Mg is folded into the monovalent concentration as a
+# Na equivalent (von Ahsen 2001) by the saltcorr=5 correction, so it is not a
+# free parameter of its own.
+snail_tm_conditions = {
+    "dnac1": 2,
+    "dnac2": 0,
+    "Na": 390.77,
+    "K": 0.02,
+    "Tris": 0.08,
+    "Mg": 0,
+    "dNTPs": 0,
+    "fmd": 10,
+}
 
 # Per-probe (padlock-specific) identifiers
 # When enabled, each padlock within a gene carries a short identifier inserted

@@ -14,7 +14,9 @@ from multi_padlock_design.select_probes import (
     screenseq,
 )
 
-MODE = "STARBARseq"  #'STARBARseq' or 'BARseq'
+# Probe chemistry: 'STARBARseq' or 'BARseq'. Change it in config.py, which is
+# also where the SNAIL arm geometry and Tm cutoffs live.
+MODE = config.mode
 
 
 def main() -> int:
@@ -64,6 +66,7 @@ def main() -> int:
             designinput[3],
             config.specificity_by_tm,
             designpars[6],  # total length
+            MODE,
         )  # used in readblastout
         print(f"Not mapped genes after candidate assignment: {notMapped}")
         createoutput.writetargetfile(
