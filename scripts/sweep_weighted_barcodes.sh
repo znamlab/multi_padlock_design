@@ -2,10 +2,10 @@
 #SBATCH --job-name=weighted_barcode_sweep
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=10
-#SBATCH --time=8:00:00
+#SBATCH --time=0:30:00
 #SBATCH --mem=16G
 #SBATCH --partition=ncpu
-#SBATCH --array=1-9
+#SBATCH --array=3-4
 #SBATCH --output=%x_%A_%a.out
 
 set -euo pipefail
@@ -27,11 +27,14 @@ echo "Node: $(hostname)"
 echo "python: $PYTHON"
 "$PYTHON" -c "import multi_padlock_design; print('multi_padlock_design:', multi_padlock_design.__file__)"
 
-# bash's $(( )) is integer-only, so use awk for the /10 and -0.1 float math
-D_GLOBAL=$(awk "BEGIN{print ($SLURM_ARRAY_TASK_ID/100)+0.2}")
-D_PREFIX=$(awk "BEGIN{print $D_GLOBAL-0.1}")
+D_GLOBAL=$SLURM_ARRAY_TASK_ID
+D_PREFIX=$((D_GLOBAL - 1))
 
 "$PYTHON" multi_padlock_design/barcodes/weighted_barcode_script.py \
   --d-global "$D_GLOBAL" \
   --d-prefix "$D_PREFIX" \
+  --method "furthest_first_hamming_threshold"\
+  --restarts 40 \
   --metric "omp"
+
+

@@ -401,6 +401,63 @@ def farthest_first_once(encoded, d, metric="hamming", dist_table=None, start_idx
     return [encoded[i] for i in chosen_idx]
 
 
+def furthest_first_hamming_threshold(
+    encoded, d_global, metric="hamming", dist_table=None, start_idx=0, return_history=False
+):
+    """Farthest-first selection restricted to the pool of candidates that
+    satisfy a pure Hamming-distance threshold.
+
+    At each step, among the remaining candidates whose minimum *Hamming*
+    distance to the chosen set is still >= d_global (the Hamming-feasible
+    pool), the one with the largest minimum `metric` distance to the chosen
+    set is picked next (so `metric`, e.g. "omp", governs the ordering among
+    Hamming-feasible candidates). The traversal stops once no remaining
+    candidate is Hamming-feasible -- it does NOT stop just because the
+    single metric-farthest candidate overall happens to be Hamming-infeasible,
+    as long as some other candidate still satisfies the Hamming threshold.
+
+    encoded: (m, n) array of already base-encoded candidates (see encode_list).
+    Returns a list of encoded rows (same convention as farthest_first_once),
+    or, if return_history=True, a (chosen, history) tuple where history is a
+    list of (barcode_str, metric_distance_to_nearest_chosen_neighbour) pairs
+    in incorporation order -- the metric distance is the value the barcode
+    was picked for, i.e. its distance to its nearest neighbour already in the
+    set at the moment it was added. The first (start_idx) entry has no
+    neighbour yet, so its distance is recorded as NaN.
+    """
+    _, vectorized_fn = get_distance_fns(metric, dist_table)
+    encoded = np.asarray(encoded)
+    n = len(encoded)
+    if n == 0:
+        return ([], []) if return_history else []
+
+    chosen_idx = [start_idx]
+    history = [(decode_arr(encoded[start_idx]), np.nan)]
+    available = np.ones(n, dtype=bool)
+    available[start_idx] = False
+    min_dists_metric = vectorized_fn(encoded, encoded[start_idx]).astype(np.float64)
+    min_dists_hamming = hamming_vectorized(encoded, encoded[start_idx]).astype(np.float64)
+
+    while available.any():
+        feasible = available & (min_dists_hamming >= d_global)
+        if not feasible.any():
+            break
+        candidate_dists = np.where(feasible, min_dists_metric, -np.inf)
+        idx = int(np.argmax(candidate_dists))
+        chosen_idx.append(idx)
+        history.append((decode_arr(encoded[idx]), float(min_dists_metric[idx])))
+        available[idx] = False
+        new_dists_metric = vectorized_fn(encoded, encoded[idx]).astype(np.float64)
+        new_dists_hamming = hamming_vectorized(encoded, encoded[idx]).astype(np.float64)
+        min_dists_metric = np.minimum(min_dists_metric, new_dists_metric)
+        min_dists_hamming = np.minimum(min_dists_hamming, new_dists_hamming)
+
+    chosen = [encoded[i] for i in chosen_idx]
+    if return_history:
+        return chosen, history
+    return chosen
+
+
 def multi_restart_greedy(
     n=7,
     alphabet="ACGT",
@@ -575,6 +632,7 @@ def _worker_selection_refine(args):
     pairwise_fn, _ = get_distance_fns(_GLOBAL_METRIC, _GLOBAL_DIST_TABLE)
     rng = random.Random(seed)
     n = len(_GLOBAL_ENCODED)
+    selection_history = None
 
     if method == "min_distance_greedy":
         idxs = list(range(n))
@@ -592,20 +650,36 @@ def _worker_selection_refine(args):
             dist_table=_GLOBAL_DIST_TABLE,
             start_idx=rng.randrange(n),
         )
+    elif method == "furthest_first_hamming_threshold":
+        chosen, selection_history = furthest_first_hamming_threshold(
+            _GLOBAL_ENCODED,
+            d,
+            metric=_GLOBAL_METRIC,
+            dist_table=_GLOBAL_DIST_TABLE,
+            start_idx=rng.randrange(n),
+            return_history=True,
+        )
     else:
         raise ValueError(f"Unknown method: {method!r}")
 
     chosen_str = [decode_arr(c) for c in chosen]
     candidates_str = [decode_arr(c) for c in _GLOBAL_ENCODED]
+    # furthest_first_hamming_threshold enforces d as a pure-Hamming threshold,
+    # not a threshold on _GLOBAL_METRIC's own scale, so refinement must check
+    # candidates against the same pure-Hamming distance to stay consistent.
+    if method == "furthest_first_hamming_threshold":
+        refine_metric, refine_dist_table = "hamming", None
+    else:
+        refine_metric, refine_dist_table = _GLOBAL_METRIC, _GLOBAL_DIST_TABLE
     refined = local_improvement_fast(
         chosen_str,
         candidates_str,
         d,
         max_passes=max_passes,
-        metric=_GLOBAL_METRIC,
-        dist_table=_GLOBAL_DIST_TABLE,
+        metric=refine_metric,
+        dist_table=refine_dist_table,
     )
-    return len(refined), refined
+    return len(refined), refined, selection_history
 
 
 def parallel_selection_with_refinement(
@@ -621,10 +695,16 @@ def parallel_selection_with_refinement(
 ):
     """Randomized-restart driver for the greedy-selection pipeline: build an
     initial set per restart (min_distance_greedy = shuffled ordered greedy,
-    farthest_first_greedy = farthest-first traversal), refine it with
+    farthest_first_greedy = farthest-first traversal thresholded on `metric`,
+    furthest_first_hamming_threshold = farthest-first traversal ordered by
+    `metric` but thresholded on pure Hamming distance), refine it with
     swap-based local_improvement_fast, and keep the largest result.
 
-    Returns (best_decoded_list, distribution_of_sizes).
+    Returns (best_decoded_list, distribution_of_sizes, selection_history).
+    selection_history is the (barcode, metric_distance_to_nearest_chosen_
+    neighbour) incorporation-order log from the winning restart's initial
+    farthest-first traversal (see furthest_first_hamming_threshold), or None
+    for methods that don't produce one.
     """
     encoded = encode_list(candidates)
     encoded = [encoded[i] for i in range(len(encoded))]
@@ -647,13 +727,13 @@ def parallel_selection_with_refinement(
         results = pool.map(_worker_selection_refine, worker_args)
 
     lengths = [r[0] for r in results]
-    best_len, best_choice = max(results, key=lambda x: x[0])
+    best_len, best_choice, best_history = max(results, key=lambda x: x[0])
     mean_len = sum(lengths) / len(lengths)
     print(
         "Finished in %.2fs. Best=%s, mean=%.1f" % (time.time() - t0, best_len, mean_len)
     )
 
-    return best_choice, lengths
+    return best_choice, lengths, best_history
 
 
 # parallelization
@@ -997,7 +1077,7 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
 
     if args.method in ("min_distance_greedy", "farthest_first_greedy"):
-        best_choice, distribution = parallel_selection_with_refinement(
+        best_choice, distribution, _selection_history = parallel_selection_with_refinement(
             all_code,
             d=args.d_global,
             method=args.method,

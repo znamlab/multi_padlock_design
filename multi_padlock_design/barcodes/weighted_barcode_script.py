@@ -1,4 +1,5 @@
 import argparse
+import csv
 import os
 import time
 
@@ -89,7 +90,7 @@ def run(
         print(f"elapsed for local improvement: {improtime - greedytime:.2f} seconds")
         print(f"codebook size: {len(all_code)}, prefix-distinct subset size: {len(subset)}, score: {score}")
     else:
-        all_code, distribution = bar.parallel_selection_with_refinement(
+        all_code, distribution, selection_history = bar.parallel_selection_with_refinement(
             candidates,
             d=d_global,
             method=method,
@@ -102,6 +103,17 @@ def run(
         selectiontime = time.time()
         print(f"elapsed for {method} + refinement: {selectiontime - start_time:.2f} seconds")
         print(distribution)
+
+        if selection_history is not None:
+            history_path = os.path.join(
+                savedir, f"selection_order_{method}_{metric}.csv"
+            )
+            with open(history_path, "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["order", "barcode", f"{metric}_distance_to_nearest_neighbour"])
+                for i, (barcode, dist) in enumerate(selection_history):
+                    writer.writerow([i, barcode, "" if np.isnan(dist) else dist])
+            print(f"wrote incorporation-order log to {history_path}")
 
         subset = bar.maximize_prefix_subset(
             all_code,
@@ -148,14 +160,24 @@ def main():
     )
     ap.add_argument(
         "--method",
-        choices=["farthest_first_greedy", "min_distance_greedy", "hillclimb"],
+        choices=[
+            "farthest_first_greedy",
+            "min_distance_greedy",
+            "furthest_first_hamming_threshold",
+            "hillclimb",
+        ],
         default="farthest_first_greedy",
         help="Codebook-construction strategy. 'farthest_first_greedy' (default) "
         "and 'min_distance_greedy' build the codebook with randomized-restart "
         "greedy/farthest-first selection plus swap-based local refinement "
-        "(bar.parallel_selection_with_refinement). 'hillclimb' is the original "
-        "pipeline: ordered greedy (bar.parallel_greedy) followed by random "
-        "insertion/swap hill-climbing (bar.local_improve_simple_fast).",
+        "(bar.parallel_selection_with_refinement), thresholding d_global on "
+        "--metric's own distance scale. 'furthest_first_hamming_threshold' "
+        "also does farthest-first selection ordered by --metric, but "
+        "thresholds d_global on pure Hamming distance instead, so d_global "
+        "stays interpretable in base-pair-mismatch terms regardless of "
+        "--metric. 'hillclimb' is the original pipeline: ordered greedy "
+        "(bar.parallel_greedy) followed by random insertion/swap "
+        "hill-climbing (bar.local_improve_simple_fast).",
     )
     ap.add_argument(
         "--restarts",
