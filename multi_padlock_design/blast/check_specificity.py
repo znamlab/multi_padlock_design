@@ -105,7 +105,7 @@ def hit_is_dangerous(
     mode,
     tm_cutoff,
     ligation_site=None,
-    padlock_len=22,
+    padlock_len=None,
     tm_cutoff_primer=None,
 ):
     """
@@ -155,7 +155,7 @@ def hit_is_dangerous(
 
 def check_specificity(
     probes_csv, out_csv=None, limit=None, keep_tmp=False,
-    mode="BARseq", arm_len=None, padlock_len=22, tm_cutoff=37.0,
+    mode="BARseq", arm_len=None, padlock_len=None, tm_cutoff=37.0,
     tm_cutoff_primer=None,
 ):
     """
@@ -328,7 +328,7 @@ def main():
         "(default: half the target length).",
     )
     ap.add_argument(
-        "--padlock-len", type=int, default=22,
+        "--padlock-len", type=int, default=config.snail_padlock_len,
         help="STARBARseq mode only: length of the padlock's target-binding arm "
         "(target[0:padlock_len]); the primer arm is target[padlock_len + 1:], "
         "leaving a 1-base gap, matching makesnails.assemble_probes (default: 22).",

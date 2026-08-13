@@ -3,7 +3,8 @@ import pandas as pd
 import numpy as np
 import random
 import itertools
-import multi_padlock_design.blast.readblast as readblast  
+import multi_padlock_design.blast.readblast as readblast
+import multi_padlock_design.config as config
 import re
 import matplotlib.pyplot as plt
 
@@ -440,9 +441,11 @@ class snailmaker():
           - overlap_5'/overlap_3' are the two halves of the shared padlock/primer
             overlap (from build_overlaps), reverse-complemented so the padlock's
             ends are complementary to the target flanking the primer's binding site.
-          - target_seq is the reverse complement of the first 22 bases of the
-            target (padlock) or of bases [23:] (primer) — the 1-base gap between
-            them is intentional (see the "leave a distance of 1" comment).
+          - target_seq is the reverse complement of the first
+            config.snail_padlock_len bases of the target (padlock) or of the
+            bases past config.snail_padlock_len + config.snail_arm_gap
+            (primer) — the gap between them is deliberately left unpaired.
+            Targets are therefore expected to be config.snail_target_len long.
           - hyb_sequence is the padlock-specific hybridization readout sequence
             (only for genes in hyb_genes).
           - barcode/UMI/extra_redundancy identify the gene and probe pair for
@@ -465,7 +468,7 @@ class snailmaker():
 
                 #padlock bits
                 subset_probes.loc[padlock, 'extra_redundancy'] = self.extra_redundancy.loc[gene].values[0]
-                subset_probes.loc[padlock, 'target_seq'] = revcomp(subset_probes.loc[padlock, 'target'][0:22])
+                subset_probes.loc[padlock, 'target_seq'] = revcomp(subset_probes.loc[padlock, 'target'][0:config.snail_padlock_len])
 
 
                 if self.hyb_probes is not None:
@@ -484,7 +487,7 @@ class snailmaker():
                 subset_probes.loc[padlock, 'overlap_3_seq'] =  revcomp(subset_probes.loc[padlock, 'overlap_sequence'][6:])
 
                 #primer bits
-                subset_probes.loc[primer, 'target_seq'] = revcomp(subset_probes.loc[primer, 'target'][23:]) #leave a distance of 1 in the target
+                subset_probes.loc[primer, 'target_seq'] = revcomp(subset_probes.loc[primer, 'target'][config.snail_padlock_len + config.snail_arm_gap:]) #leave the unpaired gap in the target
 
                 #now, assemble
                 def access(field, kind = 'padlock', reference = {'padlock':padlock, 'primer':primer}, subset_probes = subset_probes):

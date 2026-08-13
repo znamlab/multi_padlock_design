@@ -67,17 +67,40 @@ specificity_by_tm = True
 #                  so a hit is a risk only if both oligos could bind at once.
 mode = "STARBARseq"
 
-# --- STARBARseq (SNAIL) specificity model ---------------------------------
-# Arm geometry, mirroring snail_probes.makesnails.assemble_probes:
+# --- STARBARseq (SNAIL) arm geometry --------------------------------------
+# The padlock and the primer bind adjacent stretches of the target, separated
+# by a deliberately unpaired gap. snail_probes.makesnails.assemble_probes reads
+# these to slice the target:
 #   padlock target_seq = revcomp(target[0:snail_padlock_len])
 #   primer  target_seq = revcomp(target[snail_padlock_len + snail_arm_gap:])
-# i.e. the padlock binds the first snail_padlock_len bases of the target, the
-# primer binds the rest, and the bases in between are deliberately unpaired.
+# so the target windows handed to it must be snail_target_len long.
+#
+# Calibrated against the published BARseq3 SNAIL probes in benchmark_data/
+# (see benchmark_data/barseq3_probe_analysis.md): those use 18-25nt padlock
+# arms, 19-23nt primer arms and a 1-2nt gap, i.e. roughly balanced arms, not
+# the 22+1+17 split this pipeline started with. snail_padlock_len stays at 22
+# because the padlock's total length is constrained by what is optimal for RCA;
+# only the primer arm and the gap grow.
 snail_padlock_len = 22
-snail_arm_gap = 1
+snail_arm_gap = 2
+snail_primer_len = 22
+snail_target_len = snail_padlock_len + snail_arm_gap + snail_primer_len
+
+# --- STARBARseq candidate screening ---------------------------------------
+# Minimum on-target duplex Tm for each arm, applied when choosing which target
+# windows are worth BLASTing. Floors are the weakest published BARseq3 arm of
+# each kind under snail_tm_conditions (padlock 47.4 C, primer 43.1 C).
+# These replace the t1/t2 window in STARBARseq mode, which described a
+# whole-window DNA/DNA duplex that SNAIL chemistry never forms.
+snail_screen_tm_padlock = 47.0
+snail_screen_tm_primer = 43.0
+
+# --- STARBARseq specificity model -----------------------------------------
 # An off-target hit only produces signal if BOTH oligos bind, so it counts as
 # dangerous only when both arms clear their cutoff. Hybridization is done at
 # 40 C, so an arm below these cutoffs is under half duplexed and cannot compete.
+# Distinct from the screening floors above: these ask "could an off-target arm
+# hold on at all", not "is this a good on-target arm".
 snail_tm_cutoff_padlock = 37.0
 snail_tm_cutoff_primer = 37.0
 # Hybridization conditions for the DNA(probe)/RNA(target) melting temperature.
@@ -111,11 +134,13 @@ padlock_identifier_file = os.path.join(
 # tier are still unique but only distance-1 (a warning is emitted when used).
 padlock_identifier_min_distance = 2
 
-# Default CLI parameters for slurm probe design submissions
+# Default CLI parameters for slurm probe design submissions.
+# In STARBARseq mode the target window must fit the SNAIL arm geometry, and
+# tm_low/tm_high are ignored in favour of the per-arm floors above.
 probe_design_defaults = {
     "species": species,
     "arm_len": 20,
-    "total_len": 40,
+    "total_len": snail_target_len if mode == "STARBARseq" else 40,
     "interval": 5,
     "tm_low": 60,
     "tm_high": 78,

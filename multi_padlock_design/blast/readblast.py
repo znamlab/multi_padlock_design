@@ -525,7 +525,7 @@ def calc_tm_dna_rna(rna_seq, target_seq, **conditions):
     return calc_tm_NN(seq=rna_seq, cseq=target_seq, nn_table=mt.R_DNA_NN1, **conditions)
 
 
-def split_snail_arms(query, subject, start_pos, padlock_len=22, arm_gap=1):
+def split_snail_arms(query, subject, start_pos, padlock_len=None, arm_gap=None):
     """Split an aligned BLAST query/subject pair into the padlock and primer arms.
 
     Mirrors snail_probes.makesnails.assemble_probes, which builds
@@ -538,13 +538,19 @@ def split_snail_arms(query, subject, start_pos, padlock_len=22, arm_gap=1):
         query (str): aligned query sequence of one BLAST hit (may contain '-')
         subject (str): aligned subject sequence of the same hit
         start_pos (int): 1-based position of query[0] in the original target
-        padlock_len (int): length of the padlock's target-binding arm
-        arm_gap (int): unpaired target bases between the two arms
+        padlock_len (int): length of the padlock's target-binding arm;
+            defaults to config.snail_padlock_len
+        arm_gap (int): unpaired target bases between the two arms;
+            defaults to config.snail_arm_gap
 
     Returns:
         tuple[str, str, str, str]:
         (padlock_query, padlock_subject, primer_query, primer_subject)
     """
+    if padlock_len is None:
+        padlock_len = config.snail_padlock_len
+    if arm_gap is None:
+        arm_gap = config.snail_arm_gap
     gap_end = padlock_len + arm_gap
     padlock_q, padlock_s, primer_q, primer_s = [], [], [], []
     pos = start_pos

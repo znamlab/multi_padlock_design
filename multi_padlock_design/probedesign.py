@@ -50,6 +50,7 @@ def main() -> int:
             designinput[2],
             outpars[1],
             designpars,  # armlen used, but not important, only total length
+            MODE,
         )
 
         # Make blast database if it doesn't exist
