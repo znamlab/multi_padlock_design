@@ -8,12 +8,297 @@ import multi_padlock_design.config as config
 import re
 import matplotlib.pyplot as plt
 
+YAO_2023  =  '/nemo/lab/znamenskiyp/home/shared/projects/colasa_MOs_panel'
+
 
 
 def revcomp(seq):
     """Return the reverse complement of a DNA sequence string (A/T/C/G only)."""
     complement = str.maketrans('ATCG', 'TAGC')
     return seq.translate(complement)[::-1]
+
+def find_elbow(values):
+    """Index (into the ascending-sorted values) furthest below the min-max line."""
+    y = np.sort(values.astype(float))
+    x = np.arange(len(y))
+    yn = y[0] + x * ((y[-1] - y[0]) / len(y))
+    dist = yn - y
+    return np.argmax(dist), dist
+
+# Gene symbols that have been renamed. Each tuple groups names for the same
+# gene. Which spelling is correct depends on the reference, so an alias is only
+# substituted when the queried name is absent from that particular reference:
+# Ensembl 115 uses Marchf1 while Yao 2023 still uses March1, and the panel uses
+# the older Ctgf/Fam19a1/Fam19a2. Add new pairs here rather than in call sites.
+GENE_ALIASES = [
+    ("Ctgf", "Ccn2"),
+    ("Fam19a1", "Tafa1"),
+    ("Fam19a2", "Tafa2"),
+    ("March1", "Marchf1"),
+]
+
+
+def _alias_groups(aliases=GENE_ALIASES):
+    """Build {symbol: set of equivalent symbols}, merging overlapping tuples."""
+    groups = {}
+    for names in aliases:
+        merged = set(names)
+        for name in names:
+            merged |= groups.get(name, set())
+        for name in merged:
+            groups[name] = merged
+    return groups
+
+
+def resolve_gene_symbols(names, reference_symbols, aliases=GENE_ALIASES):
+    """
+    Map gene symbols onto the spelling a given reference actually uses.
+
+    A name is left alone if the reference already knows it; otherwise its
+    aliases are tried, then a case-insensitive match. Because substitution is
+    conditional on absence, the same alias table works for every reference even
+    when references disagree with each other.
+
+    Args:
+        names (iterable[str]): symbols to resolve (e.g. the panel's gene names).
+        reference_symbols (iterable[str]): symbols the reference uses.
+        aliases (list[tuple[str]]): groups of equivalent symbols.
+
+    Returns:
+        tuple[dict[str, str], list[str]]: {original: symbol used by the
+        reference} for everything that resolved, and the list that did not.
+    """
+    reference_symbols = set(reference_symbols)
+    groups = _alias_groups(aliases)
+    by_lower = {s.lower(): s for s in reference_symbols}
+
+    resolved, unresolved = {}, []
+    for name in dict.fromkeys(names):  # de-duplicate, keep input order
+        if name in reference_symbols:
+            resolved[name] = name
+            continue
+        candidates = sorted(groups.get(name, set()) - {name})
+        hit = next((c for c in candidates if c in reference_symbols), None)
+        if hit is None:  # fall back to case differences, on the name and its aliases
+            hit = next(
+                (by_lower[c.lower()] for c in [name] + candidates
+                 if c.lower() in by_lower),
+                None,
+            )
+        if hit is None:
+            unresolved.append(name)
+        else:
+            resolved[name] = hit
+    return resolved, unresolved
+
+
+def write_expression_order_files(outdir):
+    """
+    Split the assembled panel into per-expression-tier oligo order files.
+
+    Reads probes_df.csv and the panel_subclass_<level>.csv files written by
+    list_high_medium_low_expression, and writes padlock and primer order sheets
+    (OLIGO_ID, SEQUENCE) for each tier so the tiers can be pooled at different
+    concentrations.
+
+    Args:
+        outdir (Path): panel output directory holding probes_df.csv.
+
+    Returns:
+        dict[str, int]: number of padlock/primer pairs written per tier.
+    """
+    panel_dir = Path(outdir)
+    panel_df = pd.read_csv(panel_dir / "probes_df.csv")
+
+    written = {}
+    for level in ["high", "medium", "low"]:
+        subclass_path = panel_dir / f"panel_subclass_{level}.csv"
+        if not subclass_path.exists():
+            print(f"No {subclass_path.name}, skipping the {level} tier")
+            continue
+        subclass_df = pd.read_csv(subclass_path)
+        panel_level = panel_df[panel_df['gene'].isin(subclass_df['gene_names'].values)]
+
+        probes = panel_level[panel_level['length'] > 60]
+        primers = panel_level[panel_level['length'] < 60]
+        assert len(probes) == len(primers), f"{level}: probe/primer count mismatch"
+
+        probes_order = probes[['probe_id', 'full_sequence']].copy()
+        probes_order['full_sequence'] = ['/5Phos/' + seq for seq in probes_order['full_sequence'].values]
+        probes_order = probes_order.rename(columns={'probe_id': 'OLIGO_ID', 'full_sequence': 'SEQUENCE'})
+
+        primers_order = primers[['probe_id', 'full_sequence']].copy()
+        primers_order = primers_order.rename(columns={'probe_id': 'OLIGO_ID', 'full_sequence': 'SEQUENCE'})
+
+        probes_order.to_csv(panel_dir / f"panel_{level}_probes_order.csv", index=False)
+        primers_order.to_csv(panel_dir / f"panel_{level}_primers_order.csv", index=False)
+        written[level] = len(probes_order)
+        print(f"{level}: {len(probes_order)} padlock/primer pairs "
+              f"({panel_level['gene'].nunique()} genes)")
+    return written
+
+def read_yao_2023(datapath=YAO_2023):
+    '''
+    Reads the expression matrix and gene mapping files in the specified directory.
+    The function will automatically detect files that start with "WMB_processed" or "gene_mapping".
+    
+    Raises an error if multiple files match either pattern.
+
+    Parameters:
+        datapath (str or Path): Path to the directory containing the files.
+
+    Returns:
+        tuple: DataFrames for expression matrix and gene names.
+    '''
+    datapath = Path(datapath)
+
+    # Find files that start with WMB_processed or gene_mapping
+    csv_files = list(datapath.glob('WMB_processed*.csv'))
+    gene_files = list(datapath.glob('gene_mapping*.csv'))
+
+    # Check if there are multiple files for either pattern
+    if len(csv_files) > 1:
+        raise FileExistsError("Multiple files starting with 'WMB_processed' found. Please ensure there is only one matching file.")
+    if len(gene_files) > 1:
+        raise FileExistsError("Multiple files starting with 'gene_mapping' found. Please ensure there is only one matching file.")
+
+    # Check if files are found
+    if not csv_files or not gene_files:
+        raise FileNotFoundError("Could not find required files starting with 'WMB_processed' or 'gene_mapping'.")
+
+    # Read the single files found
+    df = pd.read_csv(csv_files[0])
+    gene_names = pd.read_csv(gene_files[0]).squeeze() #to return a Series
+
+    return df, gene_names
+
+def list_high_medium_low_expression(yao_2023_df, yao_2023_gene_names, probes_df,
+                                    outdir=None, n_high=10, figures=None):
+    """
+    Classify the panel's genes into low/medium/high expression tiers.
+
+    Expression is the maximum per-subclass mean in Yao 2023, so a gene counts as
+    highly expressed if it is high in *any* MOs subclass. The low/medium
+    boundary is the elbow of the sorted expression curve; the high tier is
+    simply the top n_high genes, because the tier exists to be pooled at a
+    different concentration and so needs a chosen size rather than a chosen
+    expression level.
+
+    Panel symbols are matched to Yao's via resolve_gene_symbols, and results are
+    reported back under the panel's own spelling so they join onto probes_df.
+
+    Args:
+        yao_2023_df (pd.DataFrame): expression matrix (gene columns, then
+            'cluster' and 'subclass').
+        yao_2023_gene_names (pd.Series): gene symbol per expression column.
+        probes_df (pd.DataFrame): assembled probes, needs a 'gene' column.
+        outdir (Path): if given, write panel_subclass_<tier>.csv and the figure.
+        n_high (int): number of genes in the high tier.
+        figures (list): if given, the figure is appended as
+            ('expression_classes', fig) for snailmaker.save_figures.
+
+    Returns:
+        pd.DataFrame: index gene_names (panel spelling), columns
+        max_exp_subclass and expression_class, sorted ascending by expression.
+    """
+    expression = yao_2023_df.iloc[:, :len(yao_2023_gene_names)]
+    assert expression.shape[1] == len(yao_2023_gene_names), "Number of gene columns in expression matrix does not match number of genes"
+
+    # Match the panel's symbols to whatever spelling Yao 2023 uses
+    resolved, unresolved = resolve_gene_symbols(
+        sorted(set(probes_df['gene'])), yao_2023_gene_names
+    )
+    renamed = {k: v for k, v in resolved.items() if k != v}
+    if renamed:
+        print(f"Resolved {len(renamed)} renamed symbol(s) against yao2023: {renamed}")
+    if unresolved:
+        print(f"WARNING: {len(unresolved)} panel gene(s) are absent from the yao2023 "
+              f"gene list and could not be resolved by alias, so they get no "
+              f"expression class: {unresolved}")
+    yao_to_panel = {v: k for k, v in resolved.items()}
+
+    grouped_df = yao_2023_df.drop('cluster', axis=1).groupby('subclass')
+    grouped_df = grouped_df.mean()
+    max_subclass_df = grouped_df.max(axis=0)
+    max_subclass_expression_df = pd.DataFrame(
+        max_subclass_df.values,
+        index = yao_2023_gene_names.values,
+        columns=['max_exp_subclass']
+    )
+    max_subclass_expression_df.index.name = 'gene_names'
+    panel_subclass_df = max_subclass_expression_df[
+        max_subclass_expression_df.index.isin(yao_to_panel)
+    ]
+    # report under the panel's spelling so downstream joins on probes_df['gene'] work
+    panel_subclass_df = panel_subclass_df.rename(index=yao_to_panel)
+
+    panel_subclass_df = panel_subclass_df.sort_values(by='max_exp_subclass')
+
+    n_genes = len(panel_subclass_df)
+    n_high = int(min(max(n_high, 0), n_genes))
+
+    # low/medium: elbow of the sorted expression curve
+    elbow_idx, _ = find_elbow(panel_subclass_df['max_exp_subclass'].values)
+    elbow_gene = panel_subclass_df.index[elbow_idx]
+    low_medium_boundary = panel_subclass_df.iloc[elbow_idx]['max_exp_subclass']
+
+    # high: the top n_high genes outright
+    high_start = n_genes - n_high
+    if n_high and high_start <= elbow_idx:
+        print(f"WARNING: n_high={n_high} reaches past the low/medium elbow "
+              f"(position {elbow_idx} of {n_genes}); the medium tier will be empty")
+
+    expression_class = pd.Series('low', index=panel_subclass_df.index)
+    expression_class.iloc[elbow_idx:] = 'medium'
+    if n_high:
+        expression_class.iloc[high_start:] = 'high'
+    panel_subclass_df['expression_class'] = expression_class
+
+    print(expression_class.value_counts())
+    print(f'low/medium boundary: {elbow_gene} ({low_medium_boundary:.2f})')
+    if n_high:
+        medium_high_boundary = panel_subclass_df.iloc[high_start]['max_exp_subclass']
+        print(f'medium/high boundary: {panel_subclass_df.index[high_start]} '
+              f'({medium_high_boundary:.2f}), top {n_high} genes')
+        # for reference: where the elbow of the medium+high block would have put it
+        high_df = panel_subclass_df.iloc[elbow_idx:]
+        elbow_idx_high, _ = find_elbow(high_df['max_exp_subclass'].values)
+        print(f'(the elbow within the medium+high block would have given '
+              f'{len(high_df) - elbow_idx_high} high genes)')
+    else:
+        medium_high_boundary = None
+
+    y = panel_subclass_df['max_exp_subclass'].values.astype(float)
+    x = np.arange(len(y))
+    class_colors = {'low': 'tab:blue', 'medium': 'tab:orange', 'high': 'tab:red'}
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for cls, color in class_colors.items():
+        mask = (expression_class == cls).values
+        ax.scatter(x[mask], y[mask], color=color, label=cls, s=15)
+    ax.set_yscale('log')
+    ax.set_xlabel('# genes')
+    ax.set_ylabel('Max expression per MOs subclass (yao2023)')
+    ax.axhline(low_medium_boundary, color='orange', linestyle='--',
+               label=f'low/medium: {elbow_gene}')
+    if medium_high_boundary is not None:
+        ax.axhline(medium_high_boundary, color='red', linestyle='--',
+                   label=f'medium/high: {panel_subclass_df.index[high_start]}')
+    ax.legend()
+
+    if figures is not None:
+        figures.append(('expression_classes', fig))
+
+    if outdir is not None:
+        outdir = Path(outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        fig.savefig(outdir / 'expression_classes.png', dpi=150, bbox_inches='tight')
+        for cls in ['high', 'medium', 'low']:
+            panel_subclass_df.loc[panel_subclass_df['expression_class'] == cls].to_csv(
+                outdir / f'panel_subclass_{cls}.csv', index=True)
+
+    return panel_subclass_df
+
 
 def read_candidates(targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.csv"):
     """
@@ -297,6 +582,46 @@ class snailmaker():
         for name, fig in self.figures:
             plt.figure(fig.number)
             plt.show()
+
+    def split_by_expression(self, datapath=YAO_2023, n_high=10,
+                            write_order_files=True):
+        """
+        Split the assembled panel into expression tiers using Yao 2023.
+
+        Classifies every gene in self.probes_df as low/medium/high by its
+        maximum per-subclass mean expression, writes panel_subclass_<tier>.csv
+        and expression_classes.png to self.outdir, and (by default) the per-tier
+        oligo order sheets so the tiers can be pooled at different
+        concentrations.
+
+        Run this after main(), which is what populates self.probes_df and writes
+        probes_df.csv.
+
+        Args:
+            datapath (str | Path): directory holding the WMB_processed* and
+                gene_mapping* files.
+            n_high (int): number of genes in the high tier.
+            write_order_files (bool): also write the per-tier order sheets,
+                which needs probes_df.csv to already be on disk.
+
+        Returns:
+            pd.DataFrame: gene, max_exp_subclass and expression_class.
+        """
+        if getattr(self, 'probes_df', None) is None:
+            raise RuntimeError("No probes_df yet: run main() before split_by_expression()")
+
+        yao_2023_df, yao_2023_gene_names = read_yao_2023(datapath)
+        panel_subclass_df = list_high_medium_low_expression(
+            yao_2023_df,
+            yao_2023_gene_names,
+            self.probes_df,
+            outdir=self.outdir,
+            n_high=n_high,
+            figures=self.figures,
+        )
+        if write_order_files:
+            write_expression_order_files(self.outdir)
+        return panel_subclass_df
 
     def save_figures(self, outdir):
         """Save every figure in self.figures to outdir/<name>.png."""

@@ -9,6 +9,7 @@ dependencies:
   - pip
   - numpy
   - pandas
+  - matplotlib
   - tqdm
   # any other conda-resolvable libs
   - pip:
