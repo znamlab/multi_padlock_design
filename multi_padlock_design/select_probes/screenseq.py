@@ -4,6 +4,7 @@
 
 import math
 import multiprocessing
+import os
 
 import numpy as np
 
@@ -152,8 +153,8 @@ def calculatetm(seq):
 def runscreen(argin):
     """Screen Tm and write sequences that fulfill Tm requirement to file,
     to use as blast input"""
-    dirname, header, seq, armlen, t1, t2, totallen, mode = argin
-    fname = createoutput.blastinfilename(dirname, header)
+    dirname, header, seq, armlen, t1, t2, totallen, mode, index = argin
+    fname = createoutput.blastinfilename(dirname, header, index)
 
     Tm = []
     siteChopped = []
@@ -195,7 +196,22 @@ def runscreen(argin):
             siteChopped.append(j)
 
             # write files that can be used as input in blastn
-            with open(fname + "_" + str(c) + ".fasta", "w") as fblast:
+            fasta_path = fname + "_" + str(c) + ".fasta"
+            # The temp folder is created fresh for every run, so this file can
+            # only already exist if two design sequences resolved to the same
+            # prefix. Fail here rather than silently overwriting one block's
+            # windows with another's: BLAST is then skipped for the survivor's
+            # filenames and every block but one gets another block's
+            # specificity verdicts. See
+            # docs/design_sequence_filename_collision.md.
+            if os.path.exists(fasta_path):
+                raise FileExistsError(
+                    f"{fasta_path} already exists: two design sequences share a "
+                    f"BLAST filename prefix (design sequence {index}, header "
+                    f"{header!r}). Their windows and BLAST results would be "
+                    f"cross-assigned."
+                )
+            with open(fasta_path, "w") as fblast:
                 fblast.write(">target_%d\n%s\n" % (c, seqChopped))
     return Tm, siteChopped
 
@@ -250,6 +266,7 @@ def thresholdtm(headers, sequences, dirname, designpars, mode=None):
                 designpars[4],
                 designpars[6],
                 mode,
+                c,  # disambiguates design sequences that share a header
             )
         )
     pool = multiprocessing.Pool(6)

@@ -25,20 +25,41 @@ def tempdir(outdir):
     return outdir
 
 
-def blastinfilename(dirname, filename):
+def blastinfilename(dirname, filename, index=None):
+    """Build the per-design-sequence path prefix for BLAST input/output files.
+
+    Args:
+        dirname (str): temp folder to write into.
+        filename (str): the design sequence's fasta header.
+        index (int): position of this design sequence in the design input.
+            Pass it whenever there can be more than one design sequence. The
+            prefix is otherwise derived purely from the header truncated to 30
+            characters, and a gene whose variants only agree in patches is
+            split into several consensus blocks that all carry the *same*
+            header, so every block would share one set of
+            <prefix>_target_<n>.fasta / _blast.txt files. See
+            docs/design_sequence_filename_collision.md.
+
+    Returns:
+        str: path prefix; callers append "_<window number>" plus an extension.
+    """
     toavoid = [":", "/", "\\", "[", "]", "?", '"', " ", "<", ">"]
     for i in toavoid:
         filename = filename.replace(i, "")
 
+    # The marker goes after the header-derived part, so that the gene name
+    # recovered in readblast.getcandidates (basename split on the first ".")
+    # is unchanged.
+    marker = "_target" if index is None else "_s%d_target" % index
     try:
         filenamefrag = filename.split("|")
         filename = os.path.join(
-            dirname, filenamefrag[3] + filenamefrag[4] + "_target"
+            dirname, filenamefrag[3] + filenamefrag[4] + marker
         )  # access number and name
     except Exception:
         filename = filename.replace("|", "")
         filename = os.path.join(
-            dirname, filename[:30] + "_target"
+            dirname, filename[:30] + marker
         )  # first 30 characters
     return filename
 

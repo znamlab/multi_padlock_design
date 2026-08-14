@@ -1067,7 +1067,9 @@ def getcandidates(
         for i, sites in enumerate(listSiteChopped):
             funmap.write("%s\n" % headers[i])
 
-            fname = createoutput.blastinfilename(dirnames[1], headers[i])
+            # index must match the one screenseq/parblast use for this design
+            # sequence, otherwise BLAST results are cross-assigned between blocks
+            fname = createoutput.blastinfilename(dirnames[1], headers[i], i)
 
             fastadir = os.path.join(config.BASE_DIR, config.reference_transcriptome)
             with open(
