@@ -39,6 +39,19 @@ cdna_file = os.path.join(
 )
 gencode_file = os.path.join(BASE_DIR, "gencode", r"gencode.vM38.basic.annotation.gtf")
 
+# Which transcripts of a gene are considered when collecting its variants
+# (io/retrieveseq.load_gencode). Only transcripts carrying this GENCODE tag are
+# kept:
+#   "basic"             - GENCODE Basic
+#   "GENCODE_Primary"   - GENCODE Primary
+#   "Ensembl_canonical" - Ensembl canonical
+#   None                - no tag filter, every transcript in gencode_file
+# Note gencode_file above is the *basic* annotation, in which all 127867
+# transcripts already carry "basic" (so that setting keeps everything), and
+# GENCODE_Primary and Ensembl_canonical select the same 72108 of them. Point
+# gencode_file at the comprehensive GTF if you need anything broader than Basic.
+gencode_transcript_tag = "GENCODE_Primary"
+
 # cds_file = os.path.join(
 #     BASE_DIR, reference_transcriptome, r"Homo_sapiens.GRCh38.release-115.cds.all.fa"
 # )

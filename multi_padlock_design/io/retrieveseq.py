@@ -21,6 +21,15 @@ Headers = []
 Gencode = []
 Blacklist = {}
 
+# GENCODE transcript tags that can be used to restrict a gene's variants.
+# "basic" is GENCODE Basic, "GENCODE_Primary" is GENCODE Primary and
+# "Ensembl_canonical" is the Ensembl canonical transcript. See
+# config.gencode_transcript_tag.
+GENCODE_TAGS = ("basic", "GENCODE_Primary", "Ensembl_canonical")
+
+# distinguishes "argument not given" from an explicit tag=None (no filtering)
+_UNSET = object()
+
 
 def loaddb(species):
     """Load formatted RefSeq header and sequence files"""
@@ -105,7 +114,10 @@ def querygenes(genes, species):
 
     hits = []
     if config.reference_transcriptome == "ensembl":
-        print("filtering by GENCODE Basic annotation and blacklist")
+        print(
+            f"filtering by GENCODE tag "
+            f"{getattr(config, 'gencode_transcript_tag', 'basic')!r} and blacklist"
+        )
         for gene in genes:
             orig_gene = gene
             if gene not in Acronyms:
@@ -339,7 +351,28 @@ def load_blacklist():
     return {gene: (variants or []) for gene, variants in data.items()}
 
 
-def load_gencode():
+def load_gencode(tag=_UNSET):
+    """Load the transcripts of config.gencode_file, filtered by GENCODE tag.
+
+    Args:
+        tag (str | None): keep only transcripts carrying this tag, one of
+            GENCODE_TAGS. None keeps every transcript in the file. Defaults to
+            config.gencode_transcript_tag.
+
+    Returns:
+        pd.DataFrame: gene_id, transcript_id, transcript_support_level.
+    """
+    if tag is _UNSET:
+        tag = getattr(config, "gencode_transcript_tag", "basic")
+    if tag is not None and tag not in GENCODE_TAGS:
+        raise ValueError(
+            f"gencode_transcript_tag must be one of {GENCODE_TAGS} or None, "
+            f"got {tag!r}"
+        )
+    # tags only ever appear in the attributes column, so a substring test is
+    # enough and avoids a regex per line over a ~700MB file
+    needle = None if tag is None else 'tag "%s"' % tag
+
     def extract_features(line, feature):
         match = re.search(rf'{feature} "([^"]+)"', line)
         if match:
@@ -349,11 +382,15 @@ def load_gencode():
     gene_ids = []
     transcript_ids = []
     transcript_support_levels = []
+    n_transcripts = 0
 
     with open(config.gencode_file, "r") as f:
         for line in f:
             if line.startswith("#") or line.split("\t")[2] != "transcript":
                 continue  # skip header lines and gene lines
+            n_transcripts += 1
+            if needle is not None and needle not in line:
+                continue
             line = line.strip()
             gene_id = extract_features(line, "gene_id")
             transcript_id = extract_features(line, "transcript_id")
@@ -372,4 +409,17 @@ def load_gencode():
             "transcript_support_level": transcript_support_levels,
         }
     )
+    print(
+        f"GENCODE tag {tag!r}: kept {len(gencode)}/{n_transcripts} transcripts "
+        f"from {os.path.basename(config.gencode_file)}"
+    )
+    if tag is not None and len(gencode) == n_transcripts:
+        print(
+            "  every transcript in this file carries that tag, so it is not "
+            "narrowing anything: use the comprehensive GTF to filter more tightly"
+        )
+    if not len(gencode):
+        raise ValueError(
+            f"No transcript in {config.gencode_file} carries the tag {tag!r}"
+        )
     return gencode
