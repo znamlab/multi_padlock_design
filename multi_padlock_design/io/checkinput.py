@@ -473,6 +473,24 @@ def getdesigninput():
                 "Number of genes with no common sequence after msa: %d\n"
                 % len(nocommon)
             )
+            # GENCODE tag outcome, so a gene lost to the tag filter is visible
+            # here rather than only as a missing output directory
+            f.write(
+                "GENCODE tag requested: %s\n"
+                % getattr(config, "gencode_transcript_tag", "basic")
+            )
+            fellback = retrieveseq.tag_fallbacks
+            f.write(
+                "Number of genes needing a broader GENCODE tag: %d\n" % len(fellback)
+            )
+            for g, used in sorted(fellback.items()):
+                f.write("  %s -> %s\n" % (g, used))
+            f.write(
+                "Number of genes with no variant carrying any GENCODE tag: %d\n"
+                % len(retrieveseq.tag_failures)
+            )
+            for g in sorted(retrieveseq.tag_failures):
+                f.write("  %s (no allowed variants, no probes)\n" % g)
         else:
             f.write("Input file: %s\n" % seqfile)
             f.write(

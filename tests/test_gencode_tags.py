@@ -101,3 +101,75 @@ def test_tag_matching_nothing_raises(gtf, tmp_path, monkeypatch):
 
 def test_config_default_is_valid():
     assert config.gencode_transcript_tag in retrieveseq.GENCODE_TAGS
+
+
+# --------------------------------------------------------------------------- #
+# Per-gene fallback when no variant carries the requested tag
+# --------------------------------------------------------------------------- #
+# Astn2's real situation: its only Basic transcript carries no GENCODE_Primary
+# tag, so requesting GENCODE_Primary left it with no variants and no probes,
+# silently. 6167 of 78275 genes in the basic GTF are like this.
+ASTN2_LIKE = "\n".join([
+    _row("transcript", "ENSMUST00000084496.3", "1",
+         "basic", "appris_principal_2", "CCDS"),
+]) + "\n"
+
+
+@pytest.fixture
+def astn2_gtf(tmp_path, monkeypatch):
+    path = tmp_path / "astn2.gtf"
+    path.write_text(ASTN2_LIKE)
+    monkeypatch.setattr(config, "gencode_file", str(path))
+    return path
+
+
+def test_fallback_widens_the_tag_for_that_gene(astn2_gtf):
+    gencode = retrieveseq.load_gencode(tag=None)
+    ids, used, tried = retrieveseq.select_variants(
+        gencode, "ENSMUSG01", "GENCODE_Primary", fallback=True)
+    assert ids == ["ENSMUST00000084496.3"]
+    assert used == "basic"
+    assert tried == ["GENCODE_Primary", "basic"]
+
+
+def test_without_fallback_the_gene_is_left_empty(astn2_gtf):
+    gencode = retrieveseq.load_gencode(tag=None)
+    ids, used, tried = retrieveseq.select_variants(
+        gencode, "ENSMUSG01", "GENCODE_Primary", fallback=False)
+    assert ids == [] and used is None and tried == ["GENCODE_Primary"]
+
+
+def test_fallback_does_not_widen_when_the_tag_is_present(gtf):
+    """A gene that does have a primary transcript must not be widened."""
+    gencode = retrieveseq.load_gencode(tag=None)
+    ids, used, _ = retrieveseq.select_variants(
+        gencode, "ENSMUSG01", "GENCODE_Primary", fallback=True)
+    assert used == "GENCODE_Primary"
+    assert ids == ["ENSMUST01", "ENSMUST03"]
+
+
+def test_canonical_falls_back_through_primary_then_basic(gtf):
+    """Breadth order is canonical -> primary -> basic."""
+    gencode = retrieveseq.load_gencode(tag=None)
+    ids, used, tried = retrieveseq.select_variants(
+        gencode, "ENSMUSG01", "Ensembl_canonical", fallback=True)
+    assert used == "Ensembl_canonical" and ids == ["ENSMUST01"]
+    assert tried == ["Ensembl_canonical"]
+
+
+def test_gene_absent_from_the_gtf_yields_nothing(gtf):
+    gencode = retrieveseq.load_gencode(tag=None)
+    assert retrieveseq.select_variants(gencode, "ENSMUSG_MISSING", "basic") == (
+        [], None, [])
+
+
+def test_tags_column_is_populated(gtf):
+    gencode = retrieveseq.load_gencode(tag=None)
+    tags = dict(zip(gencode["transcript_id"], gencode["tags"]))
+    assert tags["ENSMUST01"] == frozenset(
+        {"basic", "GENCODE_Primary", "Ensembl_canonical"})
+    assert tags["ENSMUST04"] == frozenset({"TAGENE"})
+
+
+def test_config_fallback_default_is_a_bool():
+    assert isinstance(config.gencode_tag_fallback, bool)
