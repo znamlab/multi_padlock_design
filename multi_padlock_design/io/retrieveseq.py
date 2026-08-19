@@ -413,11 +413,6 @@ def load_gencode(tag=_UNSET):
         f"GENCODE tag {tag!r}: kept {len(gencode)}/{n_transcripts} transcripts "
         f"from {os.path.basename(config.gencode_file)}"
     )
-    if tag is not None and len(gencode) == n_transcripts:
-        print(
-            "  every transcript in this file carries that tag, so it is not "
-            "narrowing anything: use the comprehensive GTF to filter more tightly"
-        )
     if not len(gencode):
         raise ValueError(
             f"No transcript in {config.gencode_file} carries the tag {tag!r}"

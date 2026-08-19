@@ -70,6 +70,20 @@ def main() -> int:
             MODE,
         )  # used in readblastout
         print(f"Not mapped genes after candidate assignment: {notMapped}")
+        # Per-gene funnel, so the log records where candidates were lost rather
+        # than only how many survived each stage.
+        for i, header in enumerate(designinput[1]):
+            n_screened = len(siteChopped[i])
+            n_specific = (
+                int(siteCandidates[i].shape[1]) if len(siteCandidates) > i else 0
+            )
+            createoutput.logmessage(
+                outpars,
+                f"--- funnel: {header.split()[0].lstrip('>')} "
+                f"windows passing Tm screen={n_screened}, "
+                f"specific candidate regions={n_specific}, "
+                f"unmappable sites={len(notMapped[i]) if len(notMapped) > i else 'NA'}",
+            )
         createoutput.writetargetfile(
             designinput,
             siteCandidates,

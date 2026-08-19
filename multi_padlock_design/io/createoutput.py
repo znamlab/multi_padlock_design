@@ -139,15 +139,36 @@ def writeprobefile(
             f.write("\n")
 
 
+def logpath(dirnames):
+    """Path of the run log file for this output directory.
+
+    dirnames is the `outpars` tuple: (outdir, outdir_temp, input_type).
+    """
+    t = dirnames[1].split("TempFolder")[1]
+    return os.path.join(dirnames[0], "log_" + t + ".txt")
+
+
+def logmessage(dirnames, message):
+    """Append a line to the run log and echo it to stdout.
+
+    Drop reasons used to go to stdout only, which on a cluster run means they
+    land in the scheduler output and are usually lost, leaving no record of why
+    a probe disappeared between output files. Everything that removes a
+    candidate should go through here.
+    """
+    print(message)
+    with open(logpath(dirnames), "a") as f:
+        f.write(str(message) + "\n")
+
+
 def emptyentries(targets, headers, dirnames):
     """Write genes with no candidate at all to log file"""
-    t = dirnames[1].split("TempFolder")[1]
     nocandidate = []
     for i in range(len(targets)):
         if not targets[i]:
             nocandidate.append(i)
     if len(nocandidate):
-        with open(os.path.join(dirnames[0], "log_" + t + ".txt"), "a") as f:
+        with open(logpath(dirnames), "a") as f:
             f.write("%d Gene(s) have no probe candidates:\n" % len(nocandidate))
             for i in nocandidate:
                 f.write("%s\n" % headers[i])

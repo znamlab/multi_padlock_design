@@ -13,7 +13,7 @@ import pandas as pd
 from Bio import SeqIO
 
 import multi_padlock_design.config as config
-from multi_padlock_design.io import formatrefseq
+from multi_padlock_design.io import createoutput, formatrefseq
 from multi_padlock_design.select_probes.screenseq import chopseq
 
 
@@ -226,8 +226,20 @@ def selectprobes(n, finals, headers, armlength, outpars):
         fullheader = header  # keep full header for gene ID
         first = header.split()[0]  # take the first token
         header = first.lstrip(">")  # only strip '>' if it exists
-        # Compute probe binding end positions for classification
-        target_end = [target + (1 + (2 * armlength)) for target in targetpos[i]]
+        drops = {}  # reason -> count, summarised in the log at the end
+        createoutput.logmessage(
+            outpars,
+            f"--- selection: {header} ({len(targetpos[i])} candidates from "
+            f"5.ProbesDBMappable)",
+        )
+        # Compute probe binding end positions for classification. The length
+        # comes from the target itself rather than from 2 * armlength: the SNAIL
+        # geometry is padlock + gap + primer (config.snail_target_len), so
+        # armlength no longer describes the footprint and the end would be short
+        # by the difference, misclassifying probes that only just reach the CDS.
+        target_end = [
+            pos + len(tgt) for pos, tgt in zip(targetpos[i], targets[i])
+        ]
         regions = []
 
         # use config.annotation_file (cds/utr3) instead of Ensembl cds/cdna files
@@ -342,7 +354,7 @@ def selectprobes(n, finals, headers, armlength, outpars):
             reference_variant_sequence = get_cdna(reference_variant)
             results = [
                 align_to_reference_variant(target_sequence, reference_variant_sequence)
-                for target_sequence in targets[0]
+                for target_sequence in targets[i]
             ]
             # it's a tuple of (start in ref, length of match, matched sequence)
             print(results)
@@ -351,8 +363,19 @@ def selectprobes(n, finals, headers, armlength, outpars):
                 config.cds_file, config.cdna_file, reference_variant
             )
             print(df)
+            createoutput.logmessage(
+                outpars, f"    region reference variant: {reference_variant}"
+            )
             if df.empty:
-                print("No CDS found for variant")
+                # no usable CDS coordinates, so nothing can be classified and
+                # the region filter below will drop every candidate
+                createoutput.logmessage(
+                    outpars,
+                    f"    WARNING no CDS/cDNA coordinates for {reference_variant} "
+                    f"(its CDS is not an exact substring of its cDNA, e.g. it "
+                    f"contains N): every candidate will be dropped as "
+                    f"unclassified",
+                )
                 regions = [None] * len(probes)
             else:
                 cds_start = int(df["CDS_start"].values[0])
@@ -389,20 +412,27 @@ def selectprobes(n, finals, headers, armlength, outpars):
                     continue
                 reg = regions[idx]
                 reason = "unclassified region (no match to CDS/annotation)"
-                if reg:
-                    if not any(elem in allowed_set for elem in reg):
-                        reason = f"region not allowed (region={reg}, "
+                if reg and not any(elem in allowed_set for elem in reg):
+                    reason = (
+                        f"region not allowed (region={reg}, "
                         f"allowed={binding_regions})"
-                print(
-                    f"Dropping (region filter) header={header} "
-                    f"idx={idx} reason={reason}; "
-                    f"tget_pos={targetpos[i][idx] if idx < len(targetpos[i]) else 'NA'}"
-                    f": Tm={(Tm[i][idx] if idx < len(Tm[i]) else 'NA')}; "
-                    f"probe_seq={probes[i][idx] if idx < len(probes[i]) else 'NA'}"
+                    )
+                drops[reason] = drops.get(reason, 0) + 1
+                createoutput.logmessage(
+                    outpars,
+                    f"    dropped (region filter) idx={idx} reason={reason}; "
+                    f"pos={targetpos[i][idx] if idx < len(targetpos[i]) else 'NA'}; "
+                    f"Tm={(Tm[i][idx] if idx < len(Tm[i]) else 'NA')}; "
+                    f"probe={probes[i][idx] if idx < len(probes[i]) else 'NA'}",
                 )
 
         # If nothing passed the region filter for this header, skip to next
         if not filtered_indices:
+            createoutput.logmessage(
+                outpars,
+                f"    kept 0 of {prefilter_count}; "
+                f"drops by reason: {drops if drops else 'none recorded'}",
+            )
             continue
 
         # Apply the region filter to probes, Tm, targetpos, targets
@@ -551,16 +581,25 @@ def selectprobes(n, finals, headers, armlength, outpars):
                     reasons.append("downselected to n per region")
                 if not reasons:
                     reasons = ["unspecified"]
-                print(
-                    f"Dropping (selection) header={header} region={region} idx={j}; "
-                    f"reason={'; '.join(reasons)}; target_pos={targetpos[i][j]}; "
-                    f"Tm={Tm[i][j]}; probe_seq={probes[i][j]}"
+                for r in reasons:
+                    drops[r] = drops.get(r, 0) + 1
+                createoutput.logmessage(
+                    outpars,
+                    f"    dropped (selection) region={region} idx={j}; "
+                    f"reason={'; '.join(reasons)}; pos={targetpos[i][j]}; "
+                    f"Tm={Tm[i][j]}; probe={probes[i][j]}",
                 )
                 del targets[i][j]
                 del Tm[i][j]
                 del targetpos[i][j]
                 del probes[i][j]
                 del filtered_regions[i][j]
+
+        createoutput.logmessage(
+            outpars,
+            f"    kept {len(probes[i])} of {prefilter_count}; "
+            f"drops by reason: {drops if drops else 'none'}",
+        )
 
     return (probes, Tm, targetpos, targets, filtered_regions)
 
