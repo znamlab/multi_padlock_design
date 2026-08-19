@@ -13,7 +13,7 @@ import pandas as pd
 from Bio import SeqIO
 
 import multi_padlock_design.config as config
-from multi_padlock_design.io import createoutput, formatrefseq
+from multi_padlock_design.io import createoutput
 from multi_padlock_design.select_probes.screenseq import chopseq
 
 
@@ -189,6 +189,64 @@ def removeunmapped(notmapped, targetpos, headers, targets, Tm, probes):
     return (probes, Tm, targetpos, targets)
 
 
+def read_allowed_variant_map(tempdir):
+    """Map each transcript id to every id in its gene's allowed-variant file.
+
+    retrieveseq writes <gene>_allowed_variants.fasta holding the variants that
+    survived the GENCODE tag and blacklist filters. Keying by transcript id
+    avoids having to recover the gene name from a header, and avoids the
+    ambiguity of globbing "*variants.fasta", which also matches the unfiltered
+    <gene>_variants.fasta.
+    """
+    mapping = {}
+    for path in glob.glob(os.path.join(tempdir, "*_allowed_variants.fasta")):
+        with open(path) as f:
+            ids = [line[1:].split()[0] for line in f if line.startswith(">")]
+        for tid in ids:
+            mapping[tid] = ids
+    return mapping
+
+
+def cds_coordinates(transcript_ids, cds_file=None, cdna_file=None):
+    """CDS position of each requested transcript within its own cDNA.
+
+    Returns {transcript_id: (cdna_seq, cds_start, cds_end)}. Transcripts whose
+    CDS is not an exact substring of their cDNA are omitted: that happens when
+    the CDS is padded with N for an incomplete annotation, and the position
+    cannot be located.
+    """
+    wanted = set(transcript_ids)
+    if not wanted:
+        return {}
+
+    def load(path):
+        out, tid, buf = {}, None, []
+        with open(path) as f:
+            for line in f:
+                if line.startswith(">"):
+                    if tid in wanted:
+                        out[tid] = "".join(buf)
+                    tid, buf = line[1:].split()[0], []
+                else:
+                    buf.append(line.strip())
+        if tid in wanted:
+            out[tid] = "".join(buf)
+        return out
+
+    cdna = load(cdna_file or config.cdna_file)
+    cds = load(cds_file or config.cds_file)
+    coords = {}
+    for tid, seq in cdna.items():
+        cds_seq = cds.get(tid)
+        if not cds_seq:
+            continue
+        start = seq.find(cds_seq)
+        if start < 0:
+            continue
+        coords[tid] = (seq, start, start + len(cds_seq))
+    return coords
+
+
 def selectprobes(n, finals, headers, armlength, outpars):
     """Prioritize probes with no homopolymer sequences and
     choose randomly n candidates per region
@@ -210,6 +268,23 @@ def selectprobes(n, finals, headers, armlength, outpars):
     input_type = outpars[2]
     tempdir = outpars[1]
 
+    # Allowed variants per transcript and their CDS coordinates, resolved once:
+    # find_start_end_sites reparses both Ensembl fastas on every call, which is
+    # far too slow to do per gene, let alone per variant.
+    use_annotation = bool(getattr(config, "annotation_file", None))
+    allowed_variants, cds_coords = {}, {}
+    if not use_annotation and input_type in ("fasta", "csv"):
+        allowed_variants = read_allowed_variant_map(tempdir)
+        needed = set()
+        for hdr in headers:
+            tid = hdr.split()[0].lstrip(">")
+            needed.update(allowed_variants.get(tid, [tid]))
+        cds_coords = cds_coordinates(needed)
+        print(
+            f"Resolved CDS coordinates for {len(cds_coords)}/{len(needed)} "
+            f"allowed variants"
+        )
+
     probes = finals[0]
     Tm = finals[1]
     targetpos = finals[2]
@@ -223,7 +298,6 @@ def selectprobes(n, finals, headers, armlength, outpars):
     print(f"Filtered Regions: {filtered_regions}")
 
     for i, header in enumerate(headers):
-        fullheader = header  # keep full header for gene ID
         first = header.split()[0]  # take the first token
         header = first.lstrip(">")  # only strip '>' if it exists
         drops = {}  # reason -> count, summarised in the log at the end
@@ -295,98 +369,63 @@ def selectprobes(n, finals, headers, armlength, outpars):
                 else:
                     regions = [None] * len(targetpos[i])
 
-        elif input_type == "fasta":
-            # look up CDS from Ensembl cds/cdna files by transcript id
-            transcript = header
-            cds_file = config.cds_file
-            cdna_file = config.cdna_file
-            df = find_start_end_sites(cds_file, cdna_file, transcript)
-            if not df.empty:
-                cds_start = int(df["CDS_start"].values[0])
-                cds_end = int(df["CDS_end"].values[0])
-                for index, pos in enumerate(targetpos[i]):
-                    regions.append(
-                        classify_region(pos, target_end[index], cds_start, cds_end)
-                    )
-            else:
-                regions = [None] * len(targetpos[i])
-        elif input_type == "csv":
-            # get the ensembl gene symbol
-            print(fullheader)
-            gene_symbol = get_gene_symbol(fullheader)
-            print(f"gene symbol: {gene_symbol}")
-            # find entries in the cds database for this gene symbol
-            cds_headers = str(
-                os.path.join(
-                    config.BASE_DIR,
-                    config.reference_transcriptome,
-                    f"{config.species}.cdsheaders.txt",
-                )
-            )
-            if not os.path.exists(cds_headers):
-                print(f"CDS headers file not found: {cds_headers}")
-                all_headers = []
-                print("Building CDS headers file...")
-                for hdr, _ in formatrefseq.iter_fasta([config.cds_file]):
-                    all_headers.append(hdr)
-                with open(cds_headers, "w") as f:
-                    for a in all_headers:
-                        f.write(a + "\n")
-                print("CDS headers file built.")
-
-            cds_entries = find_cds_entries(cds_headers, gene_symbol)
-            print(f"cds entries: {cds_entries}")
-            # Iterate, check if it's in the variant list,
-            # if it's not, complain.
-
-            # define variant list
-            variants = find_latest_variants_fasta(tempdir)
-            print(variants)
-            for cds_variants in cds_entries:
-                variant_id = cds_variants.split()[0].lstrip(">")
-                if variant_id in variants:
-                    print(f"Found valid (some annotated cds) variant: {variant_id}")
-                    reference_variant = variant_id
-                    break
-                else:
-                    print(f"No valid (some annotated cds) variant for: {variant_id}")
-            # map the target to the reference variant sequence
-            reference_variant_sequence = get_cdna(reference_variant)
-            results = [
-                align_to_reference_variant(target_sequence, reference_variant_sequence)
-                for target_sequence in targets[i]
-            ]
-            # it's a tuple of (start in ref, length of match, matched sequence)
-            print(results)
-            # map the reference variant cds into the cdna
-            df = find_start_end_sites(
-                config.cds_file, config.cdna_file, reference_variant
-            )
-            print(df)
+        elif input_type in ("fasta", "csv"):
+            # Classify against the transcript this design sequence came from.
+            # targetpos is already in that transcript's frame: for a single
+            # variant the design sequence *is* the transcript, and for a gene
+            # designed against a ClustalW consensus of several allowed variants
+            # correctpos has already shifted block-local positions by basepos.
+            # No alignment is needed, and none should be attempted -- a longest
+            # common substring silently returns a short match at an arbitrary
+            # position when the target is absent from the reference.
+            #
+            # A probe is accepted if it lands in an allowed region in ANY of the
+            # gene's allowed variants, because a stretch that is conserved
+            # between isoforms can be CDS in one and 3'UTR in another. Regions
+            # are therefore reported as the union over the variants that contain
+            # the probe.
+            variants = allowed_variants.get(header, [header])
             createoutput.logmessage(
-                outpars, f"    region reference variant: {reference_variant}"
+                outpars,
+                f"    classifying against {len(variants)} allowed variant(s): "
+                f"{', '.join(variants)}",
             )
-            if df.empty:
-                # no usable CDS coordinates, so nothing can be classified and
-                # the region filter below will drop every candidate
+            per_probe = {}
+            for vid in variants:
+                coords = cds_coords.get(vid)
+                if coords is None:
+                    createoutput.logmessage(
+                        outpars,
+                        f"    no usable CDS coordinates for {vid} (its CDS is not "
+                        f"an exact substring of its cDNA, e.g. it contains N): "
+                        f"skipping this variant",
+                    )
+                    continue
+                ref, cds_start, cds_end = coords
+                for index, pos in enumerate(targetpos[i]):
+                    target = targets[i][index]
+                    if vid == header:
+                        probe_start = pos  # already in this transcript's frame
+                    else:
+                        probe_start = ref.find(target)
+                        if probe_start < 0:
+                            continue  # this isoform does not contain the probe
+                    reg = classify_region(
+                        probe_start, probe_start + len(target), cds_start, cds_end
+                    )
+                    if reg:
+                        per_probe.setdefault(index, set()).update(reg)
+            regions = [
+                sorted(per_probe[index]) if index in per_probe else None
+                for index in range(len(targetpos[i]))
+            ]
+            if not any(regions):
                 createoutput.logmessage(
                     outpars,
-                    f"    WARNING no CDS/cDNA coordinates for {reference_variant} "
-                    f"(its CDS is not an exact substring of its cDNA, e.g. it "
-                    f"contains N): every candidate will be dropped as "
+                    f"    WARNING no allowed variant of {header} yielded CDS "
+                    f"coordinates, so every candidate will be dropped as "
                     f"unclassified",
                 )
-                regions = [None] * len(probes)
-            else:
-                cds_start = int(df["CDS_start"].values[0])
-                cds_end = int(df["CDS_end"].values[0])
-                for probe in results:
-                    print(probe[0], probe[0] + probe[1], cds_start, cds_end)
-                    regions.append(
-                        classify_region(
-                            probe[0], probe[0] + probe[1], cds_start, cds_end
-                        )
-                    )
         print(f"Found Regions: {regions}")
         binding_regions = config.binding_regions
         # Keep only probes whose classified regions
@@ -433,6 +472,10 @@ def selectprobes(n, finals, headers, armlength, outpars):
                 f"    kept 0 of {prefilter_count}; "
                 f"drops by reason: {drops if drops else 'none recorded'}",
             )
+            # Clear this gene rather than leaving the candidates in place: the
+            # region list is empty, so writeprobefile would raise IndexError
+            # while writing a gene that has in fact lost every probe.
+            probes[i], Tm[i], targetpos[i], targets[i] = [], [], [], []
             continue
 
         # Apply the region filter to probes, Tm, targetpos, targets
