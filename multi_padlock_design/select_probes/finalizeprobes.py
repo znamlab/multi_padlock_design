@@ -236,14 +236,23 @@ def cds_coordinates(transcript_ids, cds_file=None, cdna_file=None):
     cdna = load(cdna_file or config.cdna_file)
     cds = load(cds_file or config.cds_file)
     coords = {}
+    padded = []
     for tid, seq in cdna.items():
         cds_seq = cds.get(tid)
         if not cds_seq:
             continue
-        start = seq.find(cds_seq)
-        if start < 0:
+        located = locate_cds(seq, cds_seq)
+        if located is None:
             continue
-        coords[tid] = (seq, start, start + len(cds_seq))
+        if "N" in cds_seq:
+            padded.append(tid)
+        coords[tid] = (seq, located[0], located[1])
+    if padded:
+        print(
+            f"CDS located after stripping N padding (incomplete annotation, "
+            f"no start and/or stop codon) for {len(padded)} transcript(s): "
+            f"{sorted(padded)}"
+        )
     return coords
 
 
@@ -396,9 +405,9 @@ def selectprobes(n, finals, headers, armlength, outpars):
                 if coords is None:
                     createoutput.logmessage(
                         outpars,
-                        f"    no usable CDS coordinates for {vid} (its CDS is not "
-                        f"an exact substring of its cDNA, e.g. it contains N): "
-                        f"skipping this variant",
+                        f"    no usable CDS coordinates for {vid}: its CDS is "
+                        f"not in its cDNA even after stripping any N padding, "
+                        f"so this variant is skipped",
                     )
                     continue
                 ref, cds_start, cds_end = coords
@@ -647,12 +656,42 @@ def selectprobes(n, finals, headers, armlength, outpars):
     return (probes, Tm, targetpos, targets, filtered_regions)
 
 
+def locate_cds(cdna_seq, cds_seq):
+    """Position of a CDS within its own cDNA, tolerating N padding.
+
+    Ensembl pads the CDS of a 5'- or 3'-incomplete transcript with N so that its
+    length stays a multiple of three and the reading frame is preserved from the
+    first complete codon (GENCODE tags such transcripts cds_start_NF /
+    mRNA_start_NF). Those Ns stand for bases that are not in the transcript at
+    all, so a plain substring search for the padded CDS can never succeed. Strip
+    the padding, locate the core, then put the offset back and clamp to the
+    transcript: a CDS that begins before base 0 means the transcript has no
+    5'UTR, which is exactly right for a model that starts mid-CDS.
+
+    See docs/incomplete_cds_n_padding.md.
+
+    Returns:
+        tuple[int, int] | None: (cds_start, cds_end) in cDNA coordinates, or
+        None if the CDS cannot be located even after stripping padding.
+    """
+    start = cdna_seq.find(cds_seq)
+    if start >= 0:
+        return start, start + len(cds_seq)
+
+    core = cds_seq.strip("N")
+    if not core or core == cds_seq:
+        # nothing to strip, so the mismatch is not N padding
+        return None
+    start = cdna_seq.find(core)
+    if start < 0:
+        return None
+    lead = len(cds_seq) - len(cds_seq.lstrip("N"))
+    trail = len(cds_seq) - len(cds_seq.rstrip("N"))
+    return max(start - lead, 0), min(start + len(core) + trail, len(cdna_seq))
+
+
 def find_regions(cdna_seq, cds_seq):
-    start_cds = cdna_seq.find(cds_seq)
-    if start_cds == -1:
-        return None  # If the CDS sequence is not found in the cdna sequence
-    end_cds = start_cds + len(cds_seq)
-    return start_cds, end_cds
+    return locate_cds(cdna_seq, cds_seq)
 
 
 # Function to parse a FASTA file and return a dictionary with metadata

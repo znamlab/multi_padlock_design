@@ -64,12 +64,43 @@ def test_cds_coordinates_locates_the_cds(tmp_path):
     assert coords["T1.1"][1:] == (60, 160)
 
 
-def test_cds_coordinates_omits_transcripts_with_an_unlocatable_cds(tmp_path):
-    """The Mast3 case: a CDS padded with N is not a substring of its cDNA."""
-    (tmp_path / "cdna.fa").write_text(f">T1.1 cdna\n{CDNA}\n")
-    (tmp_path / "cds.fa").write_text(f">T1.1 cds\nNN{CDNA[62:160]}\n")
-    assert fp.cds_coordinates(["T1.1"], str(tmp_path / "cds.fa"),
-                              str(tmp_path / "cdna.fa")) == {}
+def _coords(tmp_path, cds_seq, cdna_seq=CDNA):
+    (tmp_path / "cdna.fa").write_text(f">T1.1 cdna\n{cdna_seq}\n")
+    (tmp_path / "cds.fa").write_text(f">T1.1 cds\n{cds_seq}\n")
+    return fp.cds_coordinates(["T1.1"], str(tmp_path / "cds.fa"),
+                              str(tmp_path / "cdna.fa"))
+
+
+def test_n_padded_cds_is_located_not_discarded(tmp_path):
+    """Trbc2/Mast3: Ensembl pads the CDS of a 5'-incomplete transcript with N to
+    keep it in frame, so a plain substring search fails and every probe for the
+    gene used to be dropped as unclassified."""
+    assert _coords(tmp_path, "NN" + CDNA[62:160])["T1.1"][1:] == (60, 160)
+
+
+def test_padding_before_the_transcript_start_is_clamped(tmp_path):
+    """A CDS starting at base 0 with padding would begin before the transcript;
+    clamping to 0 says 'no 5'UTR', which is right for a model starting mid-CDS.
+    This is Trbc2's real geometry."""
+    assert _coords(tmp_path, "N" + CDNA[0:160])["T1.1"][1:] == (0, 160)
+
+
+def test_trailing_padding_is_handled(tmp_path):
+    assert _coords(tmp_path, CDNA[60:158] + "NN")["T1.1"][1:] == (60, 160)
+
+
+def test_cds_genuinely_absent_is_still_omitted(tmp_path):
+    assert _coords(tmp_path, "GGGGCCCCGGGGCCCC" * 4) == {}
+
+
+def test_all_n_cds_is_omitted(tmp_path):
+    assert _coords(tmp_path, "N" * 30) == {}
+
+
+def test_locate_cds_leaves_a_normal_cds_alone(tmp_path):
+    """The fast path must be untouched for a complete annotation."""
+    assert fp.locate_cds(CDNA, CDNA[60:160]) == (60, 160)
+    assert fp.find_regions(CDNA, CDNA[60:160]) == (60, 160)
 
 
 def _run(tmpdirs, monkeypatch, variants, coords, positions, targets,
