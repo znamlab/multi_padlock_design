@@ -51,6 +51,7 @@ from multi_padlock_design.blast.readblast import (
     snail_hit_is_dangerous,
     split_arms,
 )
+from multi_padlock_design.io.gene_utils import resolve_to_reference_symbols
 
 BLAST_COLUMNS = [
     "qseqid", "sseqid", "pident", "length", "mismatch", "gapopen",
@@ -191,6 +192,26 @@ def check_specificity(
     print(f"Building transcript->gene map from {config.cdna_file}")
     transcript_to_gene = build_transcript_to_gene(config.cdna_file)
 
+    # The panel may use an older symbol than the reference (Ctgf vs Ccn2). Left
+    # as it is, a probe's own transcripts would not be recognised as its own
+    # and would be scored as off-targets, so every probe of a renamed gene
+    # would be reported as non-specific.
+    resolved, unresolved = resolve_to_reference_symbols(
+        unique_df["gene"], set(transcript_to_gene.values())
+    )
+    renamed = {k: v for k, v in resolved.items() if k != v}
+    if renamed:
+        print(f"Resolved {len(renamed)} renamed symbol(s): {renamed}")
+    if unresolved:
+        print(
+            f"WARNING: {len(unresolved)} gene(s) absent from the reference, so "
+            f"hits to their own transcripts cannot be told apart from "
+            f"off-targets and their probes will be reported as non-specific: "
+            f"{unresolved}"
+        )
+    # an unresolved gene keeps its own name, which matches no reference symbol
+    reference_gene = [resolved.get(gene, gene) for gene in unique_df["gene"]]
+
     blastn = _find_blastn()
     db_path = str(
         Path(config.BASE_DIR) / config.reference_transcriptome / f"{config.species}.transcriptome"
@@ -248,8 +269,9 @@ def check_specificity(
     target_len_by_query = {
         str(idx): len(target) for idx, target in zip(unique_df.index, unique_df["target"])
     }
+    # keyed by the symbol the reference uses, which is what hit_gene holds
     target_gene_by_query = {
-        str(idx): gene for idx, gene in zip(unique_df.index, unique_df["gene"])
+        str(idx): gene for idx, gene in zip(unique_df.index, reference_gene)
     }
 
     # Same-gene hits are the intended target, never a specificity risk --

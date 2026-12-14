@@ -129,7 +129,10 @@ def writeprobefile(
                     targets[i][j],
                     Tm[i][j],
                     targetpos[i][j] + 1,
-                    targetpos[i][j] + armlength * 2,
+                    # 1-based, inclusive. Taken from the target itself: the
+                    # target is not always 2 * armlength long (SNAIL targets
+                    # are padlock + gap + primer).
+                    targetpos[i][j] + len(targets[i][j]),
                     probes[i][j],
                     regions[i][j] if regions else "",
                 )

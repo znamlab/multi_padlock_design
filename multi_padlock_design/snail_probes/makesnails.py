@@ -329,8 +329,12 @@ def read_candidates(targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.
 
             # Load and tag with gene name (= subdir name)
             with open(tf) as f:
-                clean_lines = [line for line in f if not line.startswith(">")]
-                clean_lines = [smart_split(line.strip()) for line in clean_lines]
+                # skip the fasta-style header lines and the blank separators
+                clean_lines = [
+                    smart_split(line.strip())
+                    for line in f
+                    if line.strip() and not line.startswith(">")
+                ]
 
             header, *data = clean_lines
             if len(data)==0:
@@ -340,6 +344,11 @@ def read_candidates(targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.
                 print(f"Warning: No data found in {tf}, skipping.")
                 continue
             df = pd.DataFrame(data, columns=header)
+            # every field is read as text; give the numeric ones a numeric type
+            # so they can be written into numeric columns downstream
+            for col in ("Tm", "startpos", "endpos"):
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col])
             df["gene"] = subdir.name
             if len(df)<1:
                 print(f"Warning: No targets found in {subdir.name}, skipping.")
@@ -654,7 +663,7 @@ class snailmaker():
             else:
                 candidates.at[idx, 'homopolymer_score'] = 2 #ideal, no homopolymers of length 4 or greater
 
-        candidates.sort_values(by=['homopolymer_score'], ascending=False, inplace=True)
+        candidates = candidates.sort_values(by=['homopolymer_score'], ascending=False)
         chosen = candidates.iloc[0:n_probes]
         return chosen
 
@@ -959,10 +968,13 @@ class snailmaker():
             'Tm': np.zeros(len(probes)),
             'startpos': np.zeros(len(probes), dtype=int),
             'endpos': np.zeros(len(probes), dtype=int),
-            'transcript_region': np.zeros(len(probes), dtype=int),
-            'target': np.zeros(len(probes)),
+            # text columns start empty: a numeric placeholder would fix the
+            # column's type and reject the strings assign_targets writes
+            'transcript_region': [''] * len(probes),
+            'target': [''] * len(probes),
+            'type': [''] * len(probes),
         })
-        self.probes_df.set_index('probe_id', inplace=True)
+        self.probes_df = self.probes_df.set_index('probe_id')
         if self.hyb_genes is not None:
             self.probes_df['hyb'] = [gene in self.hyb_genes for gene in self.probes_df['gene']]
 
