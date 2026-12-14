@@ -7,13 +7,14 @@ import os
 import random
 import re
 import warnings
+from collections import Counter
 from difflib import SequenceMatcher
 
 import pandas as pd
 from Bio import SeqIO
 
 import multi_padlock_design.config as config
-from multi_padlock_design.io import formatrefseq
+from multi_padlock_design.io import createoutput
 from multi_padlock_design.select_probes.screenseq import chopseq
 
 
@@ -189,6 +190,125 @@ def removeunmapped(notmapped, targetpos, headers, targets, Tm, probes):
     return (probes, Tm, targetpos, targets)
 
 
+def read_allowed_variant_map(tempdir):
+    """Map each transcript id to every id in its gene's allowed-variant file.
+
+    retrieveseq writes <gene>_allowed_variants.fasta holding the variants that
+    survived the GENCODE tag and blacklist filters. Keying by transcript id
+    avoids having to recover the gene name from a header, and avoids the
+    ambiguity of globbing "*variants.fasta", which also matches the unfiltered
+    <gene>_variants.fasta.
+    """
+    mapping = {}
+    for path in glob.glob(os.path.join(tempdir, "*_allowed_variants.fasta")):
+        with open(path) as f:
+            ids = [line[1:].split()[0] for line in f if line.startswith(">")]
+        for tid in ids:
+            mapping[tid] = ids
+    return mapping
+
+
+def cds_coordinates(transcript_ids, cds_file=None, cdna_file=None):
+    """CDS position of each requested transcript within its own cDNA.
+
+    Returns {transcript_id: (cdna_seq, cds_start, cds_end)}. Transcripts whose
+    CDS is not an exact substring of their cDNA are omitted: that happens when
+    the CDS is padded with N for an incomplete annotation, and the position
+    cannot be located.
+    """
+    wanted = set(transcript_ids)
+    if not wanted:
+        return {}
+
+    def load(path):
+        out, tid, buf = {}, None, []
+        with open(path) as f:
+            for line in f:
+                if line.startswith(">"):
+                    if tid in wanted:
+                        out[tid] = "".join(buf)
+                    tid, buf = line[1:].split()[0], []
+                else:
+                    buf.append(line.strip())
+        if tid in wanted:
+            out[tid] = "".join(buf)
+        return out
+
+    cdna = load(cdna_file or config.cdna_file)
+    cds = load(cds_file or config.cds_file)
+    coords = {}
+    padded = []
+    for tid, seq in cdna.items():
+        cds_seq = cds.get(tid)
+        if not cds_seq:
+            continue
+        located = locate_cds(seq, cds_seq)
+        if located is None:
+            continue
+        if "N" in cds_seq:
+            padded.append(tid)
+        coords[tid] = (seq, located[0], located[1])
+    if padded:
+        print(
+            f"CDS located after stripping N padding (incomplete annotation, "
+            f"no start and/or stop codon) for {len(padded)} transcript(s): "
+            f"{sorted(padded)}"
+        )
+    return coords
+
+
+HOMOPOLYMER_REASON = "contains 4-base homopolymer in padlock (AAAA/CCCC/GGGG/TTTT)"
+DOWNSELECTED_REASON = "downselected to n per region"
+
+
+def has_homopolymer(probe):
+    """Whether a probe contains a run of four identical bases."""
+    return any(base * 4 in probe for base in "ACGT")
+
+
+def low_complexity_reason(target):
+    """Why a target is too low in complexity to use, or None if it is fine.
+
+    A target is rejected for a run of five identical bases, for a 10-nt window
+    (stepping by 5) made of at most two different bases, or when its most
+    frequent doublet (read in steps of 2) occurs at least four times and is a
+    non-homopolymer doublet repeated four times in a row.
+    """
+    if any(base * 5 in target for base in "ACGT"):
+        return ">=5 identical base run in target"
+    if any(len(set(window)) <= 2 for window in chopseq(target, 10, 5)):
+        return "low complexity in 10-mer window (<=2 unique bases)"
+    counts = Counter(chopseq(target, 2, 2))
+    top = max(counts.values(), default=0)
+    if top >= 4 and any(
+        count == top
+        and doublet not in ("AA", "CC", "GG", "TT")
+        and doublet * 4 in target
+        for doublet, count in counts.items()
+    ):
+        return "repeated non-homopolymer doublet x4 in target"
+    return None
+
+
+def pick_candidates(indices, tier, n, rng=random):
+    """Choose up to n candidates, best tier first and at random within a tier.
+
+    Args:
+        indices (list): positions of the candidates to choose among.
+        tier (list): per-position grade, lower is better; None is never chosen.
+        n (int): maximum number to choose.
+        rng: source of randomness with a ``shuffle`` method.
+
+    Returns:
+        list: the chosen positions.
+    """
+    pool = [c for c in indices if tier[c] is not None]
+    rng.shuffle(pool)
+    # the sort is stable, so the shuffled order survives within each tier
+    pool.sort(key=lambda c: tier[c])
+    return pool[:n]
+
+
 def selectprobes(n, finals, headers, armlength, outpars):
     """Prioritize probes with no homopolymer sequences and
     choose randomly n candidates per region
@@ -210,6 +330,23 @@ def selectprobes(n, finals, headers, armlength, outpars):
     input_type = outpars[2]
     tempdir = outpars[1]
 
+    # Allowed variants per transcript and their CDS coordinates, resolved once:
+    # find_start_end_sites reparses both Ensembl fastas on every call, which is
+    # far too slow to do per gene, let alone per variant.
+    use_annotation = bool(getattr(config, "annotation_file", None))
+    allowed_variants, cds_coords = {}, {}
+    if not use_annotation and input_type in ("fasta", "csv"):
+        allowed_variants = read_allowed_variant_map(tempdir)
+        needed = set()
+        for hdr in headers:
+            tid = hdr.split()[0].lstrip(">")
+            needed.update(allowed_variants.get(tid, [tid]))
+        cds_coords = cds_coordinates(needed)
+        print(
+            f"Resolved CDS coordinates for {len(cds_coords)}/{len(needed)} "
+            f"allowed variants"
+        )
+
     probes = finals[0]
     Tm = finals[1]
     targetpos = finals[2]
@@ -223,11 +360,22 @@ def selectprobes(n, finals, headers, armlength, outpars):
     print(f"Filtered Regions: {filtered_regions}")
 
     for i, header in enumerate(headers):
-        fullheader = header  # keep full header for gene ID
         first = header.split()[0]  # take the first token
         header = first.lstrip(">")  # only strip '>' if it exists
-        # Compute probe binding end positions for classification
-        target_end = [target + (1 + (2 * armlength)) for target in targetpos[i]]
+        drops = {}  # reason -> count, summarised in the log at the end
+        createoutput.logmessage(
+            outpars,
+            f"--- selection: {header} ({len(targetpos[i])} candidates from "
+            f"5.ProbesDBMappable)",
+        )
+        # Compute probe binding end positions for classification. The length
+        # comes from the target itself rather than from 2 * armlength: the SNAIL
+        # geometry is padlock + gap + primer (config.snail_target_len), so
+        # armlength no longer describes the footprint and the end would be short
+        # by the difference, misclassifying probes that only just reach the CDS.
+        target_end = [
+            pos + len(tgt) for pos, tgt in zip(targetpos[i], targets[i])
+        ]
         regions = []
 
         # use config.annotation_file (cds/utr3) instead of Ensembl cds/cdna files
@@ -283,87 +431,63 @@ def selectprobes(n, finals, headers, armlength, outpars):
                 else:
                     regions = [None] * len(targetpos[i])
 
-        elif input_type == "fasta":
-            # look up CDS from Ensembl cds/cdna files by transcript id
-            transcript = header
-            cds_file = config.cds_file
-            cdna_file = config.cdna_file
-            df = find_start_end_sites(cds_file, cdna_file, transcript)
-            if not df.empty:
-                cds_start = int(df["CDS_start"].values[0])
-                cds_end = int(df["CDS_end"].values[0])
+        elif input_type in ("fasta", "csv"):
+            # Classify against the transcript this design sequence came from.
+            # targetpos is already in that transcript's frame: for a single
+            # variant the design sequence *is* the transcript, and for a gene
+            # designed against a ClustalW consensus of several allowed variants
+            # correctpos has already shifted block-local positions by basepos.
+            # No alignment is needed, and none should be attempted -- a longest
+            # common substring silently returns a short match at an arbitrary
+            # position when the target is absent from the reference.
+            #
+            # A probe is accepted if it lands in an allowed region in ANY of the
+            # gene's allowed variants, because a stretch that is conserved
+            # between isoforms can be CDS in one and 3'UTR in another. Regions
+            # are therefore reported as the union over the variants that contain
+            # the probe.
+            variants = allowed_variants.get(header, [header])
+            createoutput.logmessage(
+                outpars,
+                f"    classifying against {len(variants)} allowed variant(s): "
+                f"{', '.join(variants)}",
+            )
+            per_probe = {}
+            for vid in variants:
+                coords = cds_coords.get(vid)
+                if coords is None:
+                    createoutput.logmessage(
+                        outpars,
+                        f"    no usable CDS coordinates for {vid}: its CDS is "
+                        f"not in its cDNA even after stripping any N padding, "
+                        f"so this variant is skipped",
+                    )
+                    continue
+                ref, cds_start, cds_end = coords
                 for index, pos in enumerate(targetpos[i]):
-                    regions.append(
-                        classify_region(pos, target_end[index], cds_start, cds_end)
+                    target = targets[i][index]
+                    if vid == header:
+                        probe_start = pos  # already in this transcript's frame
+                    else:
+                        probe_start = ref.find(target)
+                        if probe_start < 0:
+                            continue  # this isoform does not contain the probe
+                    reg = classify_region(
+                        probe_start, probe_start + len(target), cds_start, cds_end
                     )
-            else:
-                regions = [None] * len(targetpos[i])
-        elif input_type == "csv":
-            # get the ensembl gene symbol
-            print(fullheader)
-            gene_symbol = get_gene_symbol(fullheader)
-            print(f"gene symbol: {gene_symbol}")
-            # find entries in the cds database for this gene symbol
-            cds_headers = str(
-                os.path.join(
-                    config.BASE_DIR,
-                    config.reference_transcriptome,
-                    f"{config.species}.cdsheaders.txt",
-                )
-            )
-            if not os.path.exists(cds_headers):
-                print(f"CDS headers file not found: {cds_headers}")
-                all_headers = []
-                print("Building CDS headers file...")
-                for hdr, _ in formatrefseq.iter_fasta([config.cds_file]):
-                    all_headers.append(hdr)
-                with open(cds_headers, "w") as f:
-                    for a in all_headers:
-                        f.write(a + "\n")
-                print("CDS headers file built.")
-
-            cds_entries = find_cds_entries(cds_headers, gene_symbol)
-            print(f"cds entries: {cds_entries}")
-            # Iterate, check if it's in the variant list,
-            # if it's not, complain.
-
-            # define variant list
-            variants = find_latest_variants_fasta(tempdir)
-            print(variants)
-            for cds_variants in cds_entries:
-                variant_id = cds_variants.split()[0].lstrip(">")
-                if variant_id in variants:
-                    print(f"Found valid (some annotated cds) variant: {variant_id}")
-                    reference_variant = variant_id
-                    break
-                else:
-                    print(f"No valid (some annotated cds) variant for: {variant_id}")
-            # map the target to the reference variant sequence
-            reference_variant_sequence = get_cdna(reference_variant)
-            results = [
-                align_to_reference_variant(target_sequence, reference_variant_sequence)
-                for target_sequence in targets[0]
+                    if reg:
+                        per_probe.setdefault(index, set()).update(reg)
+            regions = [
+                sorted(per_probe[index]) if index in per_probe else None
+                for index in range(len(targetpos[i]))
             ]
-            # it's a tuple of (start in ref, length of match, matched sequence)
-            print(results)
-            # map the reference variant cds into the cdna
-            df = find_start_end_sites(
-                config.cds_file, config.cdna_file, reference_variant
-            )
-            print(df)
-            if df.empty:
-                print("No CDS found for variant")
-                regions = [None] * len(probes)
-            else:
-                cds_start = int(df["CDS_start"].values[0])
-                cds_end = int(df["CDS_end"].values[0])
-                for probe in results:
-                    print(probe[0], probe[0] + probe[1], cds_start, cds_end)
-                    regions.append(
-                        classify_region(
-                            probe[0], probe[0] + probe[1], cds_start, cds_end
-                        )
-                    )
+            if not any(regions):
+                createoutput.logmessage(
+                    outpars,
+                    f"    WARNING no allowed variant of {header} yielded CDS "
+                    f"coordinates, so every candidate will be dropped as "
+                    f"unclassified",
+                )
         print(f"Found Regions: {regions}")
         binding_regions = config.binding_regions
         # Keep only probes whose classified regions
@@ -389,20 +513,31 @@ def selectprobes(n, finals, headers, armlength, outpars):
                     continue
                 reg = regions[idx]
                 reason = "unclassified region (no match to CDS/annotation)"
-                if reg:
-                    if not any(elem in allowed_set for elem in reg):
-                        reason = f"region not allowed (region={reg}, "
+                if reg and not any(elem in allowed_set for elem in reg):
+                    reason = (
+                        f"region not allowed (region={reg}, "
                         f"allowed={binding_regions})"
-                print(
-                    f"Dropping (region filter) header={header} "
-                    f"idx={idx} reason={reason}; "
-                    f"tget_pos={targetpos[i][idx] if idx < len(targetpos[i]) else 'NA'}"
-                    f": Tm={(Tm[i][idx] if idx < len(Tm[i]) else 'NA')}; "
-                    f"probe_seq={probes[i][idx] if idx < len(probes[i]) else 'NA'}"
+                    )
+                drops[reason] = drops.get(reason, 0) + 1
+                createoutput.logmessage(
+                    outpars,
+                    f"    dropped (region filter) idx={idx} reason={reason}; "
+                    f"pos={targetpos[i][idx] if idx < len(targetpos[i]) else 'NA'}; "
+                    f"Tm={(Tm[i][idx] if idx < len(Tm[i]) else 'NA')}; "
+                    f"probe={probes[i][idx] if idx < len(probes[i]) else 'NA'}",
                 )
 
         # If nothing passed the region filter for this header, skip to next
         if not filtered_indices:
+            createoutput.logmessage(
+                outpars,
+                f"    kept 0 of {prefilter_count}; "
+                f"drops by reason: {drops if drops else 'none recorded'}",
+            )
+            # Clear this gene rather than leaving the candidates in place: the
+            # region list is empty, so writeprobefile would raise IndexError
+            # while writing a gene that has in fact lost every probe.
+            probes[i], Tm[i], targetpos[i], targets[i] = [], [], [], []
             continue
 
         # Apply the region filter to probes, Tm, targetpos, targets
@@ -415,162 +550,92 @@ def selectprobes(n, finals, headers, armlength, outpars):
         region_to_indices = {}
         for index, region in enumerate(filtered_regions[i]):
             region_key = tuple(region) if isinstance(region, list) else region
-            if region_key not in region_to_indices:
-                region_to_indices[region_key] = []
-            region_to_indices[region_key].append(index)
+            region_to_indices.setdefault(region_key, []).append(index)
 
+        # Grade every candidate once: 0 = clean, 1 = 4-base homopolymer in the
+        # padlock, None = low-complexity target (never selected).
+        complexity = [low_complexity_reason(target) for target in targets[i]]
+        homopolymer = [has_homopolymer(probe) for probe in probes[i]]
+        tier = [
+            None if reason else int(homo)
+            for reason, homo in zip(complexity, homopolymer)
+        ]
+
+        # Choose within each region, then rebuild the lists once. Nothing is
+        # removed while regions are still being processed: deleting per region
+        # shifted the positions that later regions had recorded, so they
+        # selected among the wrong candidates.
+        keep = set()
         for region, indices in region_to_indices.items():
-            # Guard against stale indices
-            indices = [c for c in indices if c < len(probes[i])]
-            if not indices:
-                continue
-
-            # probes with homopolymers
-            wAAAA = [c for c in indices if "AAAA" in probes[i][c]]
-            wCCCC = [c for c in indices if "CCCC" in probes[i][c]]
-            wGGGG = [c for c in indices if "GGGG" in probes[i][c]]
-            wTTTT = [c for c in indices if "TTTT" in probes[i][c]]
-            wHomo = set(wAAAA + wCCCC + wGGGG + wTTTT)
-
-            # without homopolymers
-            noHomo = list(set(indices) - wHomo)
-
-            # Track per-candidate reasons for potential dropping
-            reasons_map = {c: [] for c in indices}
-            for c in wHomo:
-                reasons_map[c].append(
-                    "contains 4-base homopolymer in padlock (AAAA/CCCC/GGGG/TTTT)"
-                )
-
-            # enough base complexity (do not consider low complexity at all)
-            complexbase = []
-            simplebase = []
-            for c in indices:
-                target = targets[i][c]
-                # remove any target has longer than 5 stretch of the same base
-                if (
-                    "GGGGG" in target
-                    or "AAAAA" in target
-                    or "CCCCC" in target
-                    or "TTTTT" in target
-                ):
-                    simplebase.append(c)
-                    reasons_map[c].append(">=5 identical base run in target")
-                else:
-                    # Chop the target sequence into
-                    # substrings of length 10 with a step of 5
-                    substring = chopseq(target, 10, 5)
-
-                    # Count the number of unique bases in each substring
-                    nbase = [len(set(j)) for j in substring]
-
-                    # If any substring has only 1 or 2 unique bases,
-                    #  it is considered simple
-                    if 1 in nbase or 2 in nbase:
-                        simplebase.append(c)
-                        reasons_map[c].append(
-                            "low complexity in 10-mer window (<=2 unique bases)"
-                        )
-                    else:
-                        # Chop the target sequence into substrings
-                        # of length 2 with a step of 2
-                        substring = chopseq(target, 2, 2)
-
-                        # Get the unique substrings
-                        unique_substring = list(set(substring))
-
-                        # Count the occurrence of each unique substring
-                        ndoublets = [substring.count(i) for i in unique_substring]
-
-                        # If the most common substring appears less than 4 times,
-                        # it is considered complex
-                        if max(ndoublets) < 4:
-                            complexbase.append(c)
-                        else:
-                            # Get the indices of the most common substrings
-                            idx = [
-                                j
-                                for j, tmp in enumerate(ndoublets)
-                                if ndoublets[j] == max(ndoublets)
-                            ]
-
-                            # Assume the sequence is not simple
-                            simple = False
-
-                            # If any of the most common substrings is not a homopolymer
-                            # and appears 4 times consecutively in the target,
-                            # it is considered simple
-                            for j in idx:
-                                if (
-                                    unique_substring[j] not in ["AA", "CC", "GG", "TT"]
-                                    and unique_substring[j] * 4 in target
-                                ):
-                                    simple = True
-                                    break
-
-                            # If the sequence is simple, add it to the simple base list
-                            if simple:
-                                simplebase.append(c)
-                                reasons_map[c].append(
-                                    "repeated non-homopolymer doublet x4 in target"
-                                )
-                            else:
-                                # Otherwise, add it to the complex base list
-                                complexbase.append(c)
-
-            # probes ranking
-            primary_targets = list(set(noHomo) & set(complexbase))
-            secondary_targets = list(wHomo & set(complexbase))
-
-            # prioritize sequence without homopolymers and no repeated substrings
-            random_pruned = set()
-            if len(primary_targets) > n:
-                pruned = random.sample(primary_targets, len(primary_targets) - n)
-                random_pruned = set(pruned)
-                deletei = pruned + list(wHomo | set(simplebase))
-            elif len(primary_targets) + len(secondary_targets) > n:
-                pruned = random.sample(
-                    secondary_targets, len(secondary_targets) - n + len(primary_targets)
-                )
-                random_pruned = set(pruned)
-                deletei = pruned + simplebase
-            else:
-                deletei = (
-                    simplebase  # if still not enough, get rid of low-complexity ones
-                )
-
-            # Log per-probe drop reasons before deleting
-            seen = set()
-            deletei.sort(reverse=True)
-            for j in deletei:
-                if j in seen or j >= len(probes[i]):
+            chosen = set(pick_candidates(indices, tier, n))
+            keep |= chosen
+            for j in indices:
+                if j in chosen:
                     continue
-                seen.add(j)
-                reasons = list(reasons_map.get(j, []))
-                if j in random_pruned:
-                    reasons.append("downselected to n per region")
-                if not reasons:
-                    reasons = ["unspecified"]
-                print(
-                    f"Dropping (selection) header={header} region={region} idx={j}; "
-                    f"reason={'; '.join(reasons)}; target_pos={targetpos[i][j]}; "
-                    f"Tm={Tm[i][j]}; probe_seq={probes[i][j]}"
+                reasons = [HOMOPOLYMER_REASON] if homopolymer[j] else []
+                # a usable candidate that was not chosen lost out to the n limit
+                reasons.append(complexity[j] or DOWNSELECTED_REASON)
+                for r in reasons:
+                    drops[r] = drops.get(r, 0) + 1
+                createoutput.logmessage(
+                    outpars,
+                    f"    dropped (selection) region={region} idx={j}; "
+                    f"reason={'; '.join(reasons)}; pos={targetpos[i][j]}; "
+                    f"Tm={Tm[i][j]}; probe={probes[i][j]}",
                 )
-                del targets[i][j]
-                del Tm[i][j]
-                del targetpos[i][j]
-                del probes[i][j]
-                del filtered_regions[i][j]
+
+        keep = sorted(keep)
+        probes[i] = [probes[i][j] for j in keep]
+        Tm[i] = [Tm[i][j] for j in keep]
+        targetpos[i] = [targetpos[i][j] for j in keep]
+        targets[i] = [targets[i][j] for j in keep]
+        filtered_regions[i] = [filtered_regions[i][j] for j in keep]
+
+        createoutput.logmessage(
+            outpars,
+            f"    kept {len(probes[i])} of {prefilter_count}; "
+            f"drops by reason: {drops if drops else 'none'}",
+        )
 
     return (probes, Tm, targetpos, targets, filtered_regions)
 
 
+def locate_cds(cdna_seq, cds_seq):
+    """Position of a CDS within its own cDNA, tolerating N padding.
+
+    Ensembl pads the CDS of a 5'- or 3'-incomplete transcript with N so that its
+    length stays a multiple of three and the reading frame is preserved from the
+    first complete codon (GENCODE tags such transcripts cds_start_NF /
+    mRNA_start_NF). Those Ns stand for bases that are not in the transcript at
+    all, so a plain substring search for the padded CDS can never succeed. Strip
+    the padding, locate the core, then put the offset back and clamp to the
+    transcript: a CDS that begins before base 0 means the transcript has no
+    5'UTR, which is exactly right for a model that starts mid-CDS.
+
+    See docs/incomplete_cds_n_padding.md.
+
+    Returns:
+        tuple[int, int] | None: (cds_start, cds_end) in cDNA coordinates, or
+        None if the CDS cannot be located even after stripping padding.
+    """
+    start = cdna_seq.find(cds_seq)
+    if start >= 0:
+        return start, start + len(cds_seq)
+
+    core = cds_seq.strip("N")
+    if not core or core == cds_seq:
+        # nothing to strip, so the mismatch is not N padding
+        return None
+    start = cdna_seq.find(core)
+    if start < 0:
+        return None
+    lead = len(cds_seq) - len(cds_seq.lstrip("N"))
+    trail = len(cds_seq) - len(cds_seq.rstrip("N"))
+    return max(start - lead, 0), min(start + len(core) + trail, len(cdna_seq))
+
+
 def find_regions(cdna_seq, cds_seq):
-    start_cds = cdna_seq.find(cds_seq)
-    if start_cds == -1:
-        return None  # If the CDS sequence is not found in the cdna sequence
-    end_cds = start_cds + len(cds_seq)
-    return start_cds, end_cds
+    return locate_cds(cdna_seq, cds_seq)
 
 
 # Function to parse a FASTA file and return a dictionary with metadata

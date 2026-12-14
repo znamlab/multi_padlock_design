@@ -12,6 +12,7 @@ dependencies = [
     "tqdm",
     "natsort",
     "znamutils @ git+ssh://git@github.com/znamlab/znamutils.git",
+    "matplotlib"
 ]
 
 license = {text = "MIT"}

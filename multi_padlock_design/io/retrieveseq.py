@@ -7,6 +7,7 @@ import os
 import re
 
 import pandas as pd
+import yaml
 from Bio import SeqIO
 
 import multi_padlock_design.config as config
@@ -18,6 +19,26 @@ Acronyms = []
 Seq = []
 Headers = []
 Gencode = []
+Blacklist = {}
+
+# GENCODE transcript tags that can be used to restrict a gene's variants.
+# "basic" is GENCODE Basic, "GENCODE_Primary" is GENCODE Primary and
+# "Ensembl_canonical" is the Ensembl canonical transcript. See
+# config.gencode_transcript_tag.
+GENCODE_TAGS = ("basic", "GENCODE_Primary", "Ensembl_canonical")
+
+# Same tags ordered narrowest to broadest. When no variant of a gene carries the
+# requested tag, the per-gene fallback widens along this order rather than
+# leaving the gene with no variants (see config.gencode_tag_fallback).
+GENCODE_TAG_BREADTH = ("Ensembl_canonical", "GENCODE_Primary", "basic")
+
+# Populated by querygenes so checkinput can report it: {gene: tag actually used}
+# for genes that needed a wider tag, and the genes that had no tagged variant.
+tag_fallbacks = {}
+tag_failures = []
+
+# distinguishes "argument not given" from an explicit tag=None (no filtering)
+_UNSET = object()
 
 
 def loaddb(species):
@@ -26,6 +47,7 @@ def loaddb(species):
     global Headers
     global Seq
     global Gencode
+    global Blacklist
 
     try:
         fastadir = os.path.join(config.BASE_DIR, config.reference_transcriptome)
@@ -77,10 +99,48 @@ def loaddb(species):
             Headers = [line.rstrip("\n") for line in f]
         with open(os.path.join(fastadir, species + ".selectedseqs.txt"), "r") as f:
             Seq = [line.rstrip("\n") for line in f]
-        Gencode = load_gencode()
+        # unfiltered, with tags: querygenes applies the tag per gene so it
+        # can fall back for a gene whose variants lack the requested tag
+        Gencode = load_gencode(tag=None)
+        Blacklist = load_blacklist()
 
     except FileNotFoundError:
         print("Cannot load fasta database due to mismatch in species.")
+
+
+def select_variants(gencode, gene_id, tag=None, fallback=True):
+    """Transcripts of one gene carrying `tag`, widening the tag if none do.
+
+    Args:
+        gencode (pd.DataFrame): unfiltered table from load_gencode(tag=None),
+            with a `tags` column.
+        gene_id (str): Ensembl gene id, as it appears in the GTF.
+        tag (str | None): requested tag; None means take every transcript.
+        fallback (bool): widen along GENCODE_TAG_BREADTH when the requested tag
+            matches nothing for this gene.
+
+    Returns:
+        tuple[list[str], str | None, list[str]]: transcript ids, the tag they
+        were selected by (None if the gene has no transcripts at all), and the
+        tags that were tried in order.
+    """
+    rows = gencode[gencode["gene_id"] == gene_id]
+    if rows.empty:
+        return [], None, []
+    if tag is None:
+        return rows["transcript_id"].tolist(), None, [None]
+
+    chain = [tag]
+    if fallback and tag in GENCODE_TAG_BREADTH:
+        chain = list(GENCODE_TAG_BREADTH[GENCODE_TAG_BREADTH.index(tag):])
+
+    tried = []
+    for candidate in chain:
+        tried.append(candidate)
+        keep = rows[rows["tags"].apply(lambda tags: candidate in tags)]
+        if not keep.empty:
+            return keep["transcript_id"].tolist(), candidate, tried
+    return [], None, tried
 
 
 def querygenes(genes, species):
@@ -101,43 +161,86 @@ def querygenes(genes, species):
 
     hits = []
     if config.reference_transcriptome == "ensembl":
-        print("filtering by GENCODE Basic annotation")
+        global tag_fallbacks
+        global tag_failures
+        tag_fallbacks = {}
+        tag_failures = []
+        requested_tag = getattr(config, "gencode_transcript_tag", "basic")
+        fallback = getattr(config, "gencode_tag_fallback", True)
+        masks = []
+        print(f"filtering by GENCODE tag {requested_tag!r} and blacklist")
         for gene in genes:
+            orig_gene = gene
             if gene not in Acronyms:
                 translated_id = get_gene_synonyms(
                     config.species, gene
                 )  # Correct gene name if possible
                 if translated_id not in Acronyms:
                     hits.append([])
+                    masks.append([])
                     continue
                 else:
                     gene = translated_id
-            # get ensembl ID
-            ensembl_ID = [
-                get_ensembl_id(header) for header in Headers if gene in header
-            ][0]
+            # get ensembl ID: exact match on gene symbol (Acronyms is index-aligned
+            # with Headers), not a substring search, which can match unrelated
+            # genes whose symbol contains this one (e.g. "Sst" in "Ssty2")
+            ensembl_ID = next(
+                get_ensembl_id(header)
+                for i, header in enumerate(Headers)
+                if Acronyms[i] == gene
+            )
             print(f"Querying for {ensembl_ID}")
-            # filter by Gencode basic annotation
-            allowed_variants = Gencode[Gencode["gene_id"] == ensembl_ID][
-                "transcript_id"
-            ].tolist()
-            supporting_evidence = Gencode[Gencode["gene_id"] == ensembl_ID][
-                "transcript_support_level"
-            ].tolist()
+            # Pick this gene's variants by GENCODE tag, widening the tag for
+            # this gene alone if nothing carries the requested one.
+            allowed_variants, tag_used, tried = select_variants(
+                Gencode, ensembl_ID, requested_tag, fallback
+            )
+            if tag_used != requested_tag:
+                if allowed_variants:
+                    tag_fallbacks[orig_gene] = tag_used
+                    print(
+                        f"WARNING {orig_gene} ({ensembl_ID}): no variant carries "
+                        f"tag {requested_tag!r}, falling back to {tag_used!r} "
+                        f"(tried {tried})"
+                    )
+                else:
+                    tag_failures.append(orig_gene)
+                    print(
+                        f"WARNING {orig_gene} ({ensembl_ID}): no variant carries "
+                        f"any of the tags {tried}, so this gene has no allowed "
+                        f"variants and will produce no probes"
+                    )
+            supporting_evidence = Gencode[
+                Gencode["transcript_id"].isin(allowed_variants)
+            ]["transcript_support_level"].tolist()
             print(
-                f"allowed variants: {allowed_variants},"
+                f"allowed variants ({tag_used!r}): {allowed_variants},"
                 f" supporting evidence: {supporting_evidence} (1 is best)"
             )
+            # user-curated variants to exclude regardless of GENCODE annotation
+            blacklisted_variants = set(Blacklist.get(orig_gene, []))
+            if blacklisted_variants:
+                print(f"blacklisted variants for {orig_gene}: {blacklisted_variants}")
             # now form the list of all variants and provide a mask
             hit = [
-                c for c, header in enumerate(Headers) if ensembl_ID in header
-            ]  # variant search now happens via ensembl ID
-            # filter hits by allowed variants
-            hit_masked = [(Headers[h].split()[0][1:] in allowed_variants) for h in hit]
-            # filter hits by allowed
+                c
+                for c, header in enumerate(Headers)
+                if get_ensembl_id(header) == ensembl_ID
+            ]  # variant search now happens via exact ensembl ID match, not substring
+            # filter hits by allowed variants and remove blacklisted ones.
+            # One mask per gene: the mask used to be built inside this loop but
+            # returned outside it, so every gene was masked with the last gene's
+            # mask (harmless only because jobs process a single gene).
+            masks.append(
+                [
+                    (Headers[h].split()[0][1:] in allowed_variants)
+                    and (Headers[h].split()[0][1:] not in blacklisted_variants)
+                    for h in hit
+                ]
+            )
             hits.append(hit)
 
-        return (hits, hit_masked)
+        return (hits, masks)
 
     else:
         for gene in genes:
@@ -197,7 +300,8 @@ def findseq(genes, hits, dirname):
             if (
                 config.reference_transcriptome == "ensembl"
             ):  # only keep variants that pass the GENCODE mask
-                hit = [h for i, h in enumerate(hit) if hitmask[i]]
+                # and have not been blacklisted by the user
+                hit = [h for i, h in enumerate(hit) if hitmask[c][i]]
                 if len(hit) == 1:
                     msa = []  # we CLUSTAL as a function of the filtered variants
                     targets.append(Seq[hit[0]])
@@ -309,7 +413,38 @@ def findseq(genes, hits, dirname):
     return headers, basepos, targets, msa, nocommon, variants
 
 
-def load_gencode():
+def load_blacklist():
+    """Load user-curated per-gene transcript blacklist, if configured"""
+    path = getattr(config, "blacklist_variant_path", None)
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, "r") as f:
+        data = yaml.safe_load(f) or {}
+    return {gene: (variants or []) for gene, variants in data.items()}
+
+
+def load_gencode(tag=_UNSET):
+    """Load the transcripts of config.gencode_file, filtered by GENCODE tag.
+
+    Args:
+        tag (str | None): keep only transcripts carrying this tag, one of
+            GENCODE_TAGS. None keeps every transcript in the file. Defaults to
+            config.gencode_transcript_tag.
+
+    Returns:
+        pd.DataFrame: gene_id, transcript_id, transcript_support_level.
+    """
+    if tag is _UNSET:
+        tag = getattr(config, "gencode_transcript_tag", "basic")
+    if tag is not None and tag not in GENCODE_TAGS:
+        raise ValueError(
+            f"gencode_transcript_tag must be one of {GENCODE_TAGS} or None, "
+            f"got {tag!r}"
+        )
+    # tags only ever appear in the attributes column, so a substring test is
+    # enough and avoids a regex per line over a ~700MB file
+    needle = None if tag is None else 'tag "%s"' % tag
+
     def extract_features(line, feature):
         match = re.search(rf'{feature} "([^"]+)"', line)
         if match:
@@ -319,11 +454,16 @@ def load_gencode():
     gene_ids = []
     transcript_ids = []
     transcript_support_levels = []
+    tags = []
+    n_transcripts = 0
 
     with open(config.gencode_file, "r") as f:
         for line in f:
             if line.startswith("#") or line.split("\t")[2] != "transcript":
                 continue  # skip header lines and gene lines
+            n_transcripts += 1
+            if needle is not None and needle not in line:
+                continue
             line = line.strip()
             gene_id = extract_features(line, "gene_id")
             transcript_id = extract_features(line, "transcript_id")
@@ -334,12 +474,24 @@ def load_gencode():
                 gene_ids.append(gene_id)
                 transcript_ids.append(transcript_id)
                 transcript_support_levels.append(transcript_support_level)
+                # keep every tag so the per-gene fallback can widen the choice
+                # without re-reading this file
+                tags.append(frozenset(re.findall(r'tag "([^"]+)"', line)))
 
     gencode = pd.DataFrame(
         {
             "gene_id": gene_ids,
             "transcript_id": transcript_ids,
             "transcript_support_level": transcript_support_levels,
+            "tags": tags,
         }
     )
+    print(
+        f"GENCODE tag {tag!r}: kept {len(gencode)}/{n_transcripts} transcripts "
+        f"from {os.path.basename(config.gencode_file)}"
+    )
+    if not len(gencode):
+        raise ValueError(
+            f"No transcript in {config.gencode_file} carries the tag {tag!r}"
+        )
     return gencode

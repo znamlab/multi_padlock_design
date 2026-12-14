@@ -14,7 +14,9 @@ from multi_padlock_design.select_probes import (
     screenseq,
 )
 
-MODE = "STARBARseq"  #'STARBARseq' or 'BARseq'
+# Probe chemistry: 'STARBARseq' or 'BARseq'. Change it in config.py, which is
+# also where the SNAIL arm geometry and Tm cutoffs live.
+MODE = config.mode
 
 
 def main() -> int:
@@ -48,6 +50,7 @@ def main() -> int:
             designinput[2],
             outpars[1],
             designpars,  # armlen used, but not important, only total length
+            MODE,
         )
 
         # Make blast database if it doesn't exist
@@ -64,8 +67,23 @@ def main() -> int:
             designinput[3],
             config.specificity_by_tm,
             designpars[6],  # total length
+            MODE,
         )  # used in readblastout
         print(f"Not mapped genes after candidate assignment: {notMapped}")
+        # Per-gene funnel, so the log records where candidates were lost rather
+        # than only how many survived each stage.
+        for i, header in enumerate(designinput[1]):
+            n_screened = len(siteChopped[i])
+            n_specific = (
+                int(siteCandidates[i].shape[1]) if len(siteCandidates) > i else 0
+            )
+            createoutput.logmessage(
+                outpars,
+                f"--- funnel: {header.split()[0].lstrip('>')} "
+                f"windows passing Tm screen={n_screened}, "
+                f"specific candidate regions={n_specific}, "
+                f"unmappable sites={len(notMapped[i]) if len(notMapped) > i else 'NA'}",
+            )
         createoutput.writetargetfile(
             designinput,
             siteCandidates,

@@ -93,7 +93,9 @@ def continueblast(listSiteChopped, headers, dirname, designpars):
     for i, sites in tqdm(enumerate(listSiteChopped)):
         print(headers[i])
         NextProcess = 0
-        fname = createoutput.blastinfilename(dirname, headers[i])
+        # index must match the one screenseq/readblast use for this design
+        # sequence, otherwise BLAST results are cross-assigned between blocks
+        fname = createoutput.blastinfilename(dirname, headers[i], i)
 
         runningblast()  # start the max processes running
         while len(Processes) > 0:  # still going on

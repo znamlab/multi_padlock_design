@@ -15,6 +15,9 @@ from multi_padlock_design.io import createoutput
 notmapped = []
 funmap = []
 
+# Probe chemistries the specificity model knows about (see config.mode)
+MODES = ("BARseq", "STARBARseq")
+
 dna_IMM1 = {
     "AG/TT": (1.0, 0.9),
     "AT/TG": (-2.5, -8.3),
@@ -455,7 +458,20 @@ def calc_tm_NN(
     fmd=24,
     strict=True,
     saltcorr=5,
+    nn_table=None,
 ):
+    #fmd is in v/v percent, Na, K, Tris, Mg, dNTPs are in mM, dnac1 and dnac2 are in nM
+    """Tm of the duplex formed by `seq` and the complement of `cseq`.
+
+    `seq` is one strand written 5'->3'; `cseq` is written in the same
+    left-to-right order, so `seq[i]` pairs with `complement(cseq[i])` -- the
+    position is a match wherever `seq[i] == cseq[i]` and a mismatch otherwise.
+
+    nn_table defaults to Biopython's DNA/DNA table (Allawi & SantaLucia 1997).
+    mt.R_DNA_NN1 gives DNA/RNA hybrids, but that table is asymmetric and
+    expects the RNA strand in `seq`, so call calc_tm_dna_rna() instead of
+    passing it here by hand.
+    """
     if cseq is None:
         cseq = seq
     gc_percent = (seq.count("G") + seq.count("C")) / len(seq)
@@ -477,12 +493,143 @@ def calc_tm_NN(
             tmm_table=dna_TMM1,
             strict=strict,
             saltcorr=saltcorr,
+            nn_table=nn_table,
         ),
         fmd=fmd,
         fmdmethod=2,
         GC=gc_percent,
     )
     return tm
+
+
+def calc_tm_dna_rna(rna_seq, target_seq, **conditions):
+    """Tm of a DNA probe bound to an RNA target (SNAIL / STARBARseq chemistry).
+
+    Args:
+        rna_seq: the transcript actually being bound, 5'->3' (a BLAST subject).
+        target_seq: the sequence the probe was designed against, in the same
+            orientation and alignment frame (a BLAST query). The probe is
+            revcomp(target_seq), so the DNA base opposite rna_seq[i] is
+            complement(target_seq[i]) -- which is the duplex calc_tm_NN builds.
+        **conditions: overrides for config.snail_tm_conditions.
+
+    Uses Sugimoto (1995) RNA/DNA nearest-neighbour values. That table is
+    asymmetric (rAA.dTT and rUU.dAA are different duplexes), so the RNA has to
+    go in `seq` and the DNA in `c_seq`. Passing them the other way round scores
+    the complement of the real mismatch -- a stable rG.dT wobble gets priced as
+    a destabilizing A.C pair. No RNA/DNA mismatch parameters exist, so
+    mismatched and terminal positions fall back to the DNA/DNA increments in
+    dna_IMM1/dna_TMM1.
+    """
+    conditions = {**config.snail_tm_conditions, **conditions}
+    return calc_tm_NN(seq=rna_seq, cseq=target_seq, nn_table=mt.R_DNA_NN1, **conditions)
+
+
+def split_snail_arms(query, subject, start_pos, padlock_len=None, arm_gap=None):
+    """Split an aligned BLAST query/subject pair into the padlock and primer arms.
+
+    Mirrors snail_probes.makesnails.assemble_probes, which builds
+    target_seq = revcomp(target[0:padlock_len]) for the padlock and
+    revcomp(target[padlock_len + arm_gap:]) for the primer: the padlock binds
+    target positions 1..padlock_len, the primer binds everything past the
+    deliberately unpaired arm_gap bases, and those gap bases belong to neither.
+
+    Args:
+        query (str): aligned query sequence of one BLAST hit (may contain '-')
+        subject (str): aligned subject sequence of the same hit
+        start_pos (int): 1-based position of query[0] in the original target
+        padlock_len (int): length of the padlock's target-binding arm;
+            defaults to config.snail_padlock_len
+        arm_gap (int): unpaired target bases between the two arms;
+            defaults to config.snail_arm_gap
+
+    Returns:
+        tuple[str, str, str, str]:
+        (padlock_query, padlock_subject, primer_query, primer_subject)
+    """
+    if padlock_len is None:
+        padlock_len = config.snail_padlock_len
+    if arm_gap is None:
+        arm_gap = config.snail_arm_gap
+    gap_end = padlock_len + arm_gap
+    padlock_q, padlock_s, primer_q, primer_s = [], [], [], []
+    pos = start_pos
+    for q, s in zip(query, subject):
+        if pos <= padlock_len:
+            padlock_q.append(q)
+            padlock_s.append(s)
+        elif pos > gap_end:
+            primer_q.append(q)
+            primer_s.append(s)
+        # else: the intentional gap between the arms, part of neither
+        # A '-' in the query is an insertion in the subject: it consumes no
+        # base of the target, so it must not advance the target coordinate that
+        # decides where the arm boundary falls. The column itself is kept, as
+        # in split_arms.
+        if q != "-":
+            pos += 1
+    return (
+        "".join(padlock_q),
+        "".join(padlock_s),
+        "".join(primer_q),
+        "".join(primer_s),
+    )
+
+
+def snail_arm_tm(arm_query, arm_subject, **conditions):
+    """Tm of one SNAIL arm against a BLAST hit, or None if the alignment barely
+    touches that arm (nothing to say about a 0-1 base overlap)."""
+    arm_query, arm_subject = arm_query.strip(), arm_subject.strip()
+    if len(arm_query) < 2:
+        return None
+    # Fill gaps from the opposite strand, as the BARseq path does. This scores
+    # a bulged base as if it were paired and so overestimates the Tm, which
+    # errs towards calling hits dangerous.
+    arm_query, arm_subject = fill_gaps(arm_query, arm_subject)
+    return calc_tm_dna_rna(arm_subject, arm_query, **conditions)
+
+
+def snail_hit_is_dangerous(
+    query,
+    subject,
+    start_pos,
+    padlock_len=None,
+    arm_gap=None,
+    tm_cutoff_padlock=None,
+    tm_cutoff_primer=None,
+    **conditions,
+):
+    """Whether one BLAST hit is a plausible off-target risk for SNAIL probes.
+
+    The padlock and the primer are separate oligos that hybridize
+    independently, and both have to be bound for a hit to give any signal (the
+    padlock is circularized on the primer's overlap and the primer seeds the
+    RCA). So a hit only counts against a probe when *both* arms clear their Tm
+    cutoff. Nothing is ligated on the target, so unlike BARseq a mismatch beside
+    the junction protects against nothing and is not checked.
+
+    An arm the alignment never reaches cannot be hybridizing, so a hit covering
+    only one arm is not dangerous.
+
+    Geometry and cutoffs default to the config values.
+    """
+    if padlock_len is None:
+        padlock_len = config.snail_padlock_len
+    if arm_gap is None:
+        arm_gap = config.snail_arm_gap
+    if tm_cutoff_padlock is None:
+        tm_cutoff_padlock = config.snail_tm_cutoff_padlock
+    if tm_cutoff_primer is None:
+        tm_cutoff_primer = config.snail_tm_cutoff_primer
+
+    padlock_q, padlock_s, primer_q, primer_s = split_snail_arms(
+        query, subject, start_pos, padlock_len, arm_gap
+    )
+    tm_padlock = snail_arm_tm(padlock_q, padlock_s, **conditions)
+    tm_primer = snail_arm_tm(primer_q, primer_s, **conditions)
+    if tm_padlock is None or tm_primer is None:
+        return False
+    return tm_padlock >= tm_cutoff_padlock and tm_primer >= tm_cutoff_primer
 
 
 def has_gap_or_mismatch(query, subject, ligation_site, start_pos, buffer=3):
@@ -590,7 +737,9 @@ def fill_gaps(query, subject):
     return "".join(filled_query), "".join(filled_subject)
 
 
-def readblastout(file, armlength, variants, totallen, specificity_by_tm=False):
+def readblastout(
+    file, armlength, variants, totallen, specificity_by_tm=False, mode="BARseq"
+):
     """Read the results from blast
 
     Args:
@@ -598,6 +747,11 @@ def readblastout(file, armlength, variants, totallen, specificity_by_tm=False):
         armlength: int, length of the arm
         variants: list, list of variants to check for
         totallen: int, total length of the probe
+        specificity_by_tm: bool, judge hits by arm Tm instead of %identity
+        mode: str, probe chemistry, one of MODES. "BARseq" splits the hit at
+            the ligation junction and needs a ligatable junction; "STARBARseq"
+            splits it into the SNAIL padlock and primer arms and needs both to
+            bind. Only used when specificity_by_tm is True.
 
     Returns:
         specific: bool, True if the sequence is specific, False if not
@@ -634,15 +788,25 @@ def readblastout(file, armlength, variants, totallen, specificity_by_tm=False):
                         # Filter hits based on Tm of each arm and mismatches
                         # near the ligation site
                         ligation_site = armlength + 1
-                        # query is the padlock sequence
+                        # query is the target sequence the probe was designed
+                        # against; the probe itself is its reverse complement
                         query_seq = columns[12]
                         # subject is the transcript database sequence
                         subject_seq = columns[13].split("\n")[0]
                         query_start = int(columns[6])
                         if specificity_by_tm:
+                            dangerous = False
+                            if mode == "STARBARseq":
+                                # Nothing is ligated on the target, so the
+                                # junction is not checked; the padlock and the
+                                # primer bind independently and both have to
+                                # hold for the hit to be a risk.
+                                dangerous = snail_hit_is_dangerous(
+                                    query_seq, subject_seq, query_start
+                                )
                             # First check if the sequences have gaps or
                             # mismatches near the ligation site
-                            if not has_gap_or_mismatch(
+                            elif not has_gap_or_mismatch(
                                 query_seq, subject_seq, ligation_site, query_start
                             ):
                                 # Then split the sequences into
@@ -687,95 +851,94 @@ def readblastout(file, armlength, variants, totallen, specificity_by_tm=False):
                                 else:
                                     tm_right = None
                                 # If both arms have Tm > 37, it's a valid probe
-                                if (tm_left < 37) or (tm_right < 37):
-                                    print("Invalid probe")
-                                else:
-                                    print("Valid probe")
-                                    # First check if variants are provided
-                                    if len(variants):
-                                        # If they are and the hit is not in them,
-                                        # this is a non specific hit
-                                        # check if we are using Ensembl ID's
-                                        # because versions in the IDs are tricky
-                                        if config.reference_transcriptome == "ensembl":
-                                            # Strip version suffixes for comparison
-                                            hit_core = hit.split(".")[0]
-                                            if isinstance(
-                                                variants[0], list
-                                            ):  # multiple variants
-                                                variant_cores = [
-                                                    v.split(".")[0] for v in variants[0]
-                                                ]
-                                            elif isinstance(
-                                                variants[0], str
-                                            ):  # one variant
-                                                variant_cores = [
-                                                    variants[0].split(".")[0]
-                                                ]
-                                        else:
-                                            # no version number on refseq
-                                            # so just compare directly
-                                            hit_core = hit
-                                            variant_cores = (
-                                                variants
-                                                if isinstance(variants, list)
-                                                else [variants]
-                                            )
-                                        if hit_core not in variant_cores:
-                                            # Log non-specific hits to a file
-                                            if isinstance(variants, list):
-                                                with open(
-                                                    os.path.join(
-                                                        os.path.dirname(file),
-                                                        "homology.txt",
-                                                    ),
-                                                    "a",
-                                                ) as fsimilar:
-                                                    fsimilar.write(
-                                                        "%s,%s\n" % (hit, variants[0])
-                                                    )
-                                            else:
-                                                with open(
-                                                    os.path.join(
-                                                        os.path.dirname(file),
-                                                        "homology.txt",
-                                                    ),
-                                                    "a",
-                                                ) as fsimilar:
-                                                    fsimilar.write(
-                                                        "%s,%s\n" % (hit, variants)
-                                                    )
-                                            specific = False
-                                        # Otherwise, the hit is specific
-                                        else:
-                                            # And if it's a perfect
-                                            # match mark it as mappable
-                                            if (
-                                                float(scores[0]) == 100
-                                                and int(scores[1]) == totallen
-                                            ):
-                                                mappable = True
-                                    # If no variants are provided, check if the hit is
-                                    # the same as the input sequence
+                                dangerous = not ((tm_left < 37) or (tm_right < 37))
+                            if not dangerous:
+                                print("Invalid probe")
+                            else:
+                                print("Valid probe")
+                                # First check if variants are provided
+                                if len(variants):
+                                    # If they are and the hit is not in them,
+                                    # this is a non specific hit
+                                    # check if we are using Ensembl ID's
+                                    # because versions in the IDs are tricky
+                                    if config.reference_transcriptome == "ensembl":
+                                        # Strip version suffixes for comparison
+                                        hit_core = hit.split(".")[0]
+                                        if isinstance(
+                                            variants[0], list
+                                        ):  # multiple variants
+                                            variant_cores = [
+                                                v.split(".")[0] for v in variants[0]
+                                            ]
+                                        elif isinstance(
+                                            variants[0], str
+                                        ):  # one variant
+                                            variant_cores = [variants[0].split(".")[0]]
                                     else:
-                                        import warnings
-
-                                        warnings.warn(
-                                            (
-                                                "No gene variants searched for "
-                                                "due to providing fasta input, "
-                                                "only checking if blast hits are "
-                                                "the same as the input sequence"
-                                            )
+                                        # no version number on refseq
+                                        # so just compare directly
+                                        hit_core = hit
+                                        variant_cores = (
+                                            variants
+                                            if isinstance(variants, list)
+                                            else [variants]
                                         )
-                                        if hit not in file.split("/")[-1]:
-                                            specific = False
+                                    if hit_core not in variant_cores:
+                                        # Log non-specific hits to a file
+                                        if isinstance(variants, list):
+                                            with open(
+                                                os.path.join(
+                                                    os.path.dirname(file),
+                                                    "homology.txt",
+                                                ),
+                                                "a",
+                                            ) as fsimilar:
+                                                fsimilar.write(
+                                                    "%s,%s\n" % (hit, variants[0])
+                                                )
                                         else:
-                                            if (
-                                                float(scores[0]) == 100
-                                                and int(scores[1]) == totallen
-                                            ):
-                                                mappable = True
+                                            with open(
+                                                os.path.join(
+                                                    os.path.dirname(file),
+                                                    "homology.txt",
+                                                ),
+                                                "a",
+                                            ) as fsimilar:
+                                                fsimilar.write(
+                                                    "%s,%s\n" % (hit, variants)
+                                                )
+                                        specific = False
+                                    # Otherwise, the hit is specific
+                                    else:
+                                        # And if it's a perfect
+                                        # match mark it as mappable
+                                        if (
+                                            float(scores[0]) == 100
+                                            and int(scores[1]) == totallen
+                                        ):
+                                            mappable = True
+                                # If no variants are provided, check if the hit is
+                                # the same as the input sequence
+                                else:
+                                    import warnings
+
+                                    warnings.warn(
+                                        (
+                                            "No gene variants searched for "
+                                            "due to providing fasta input, "
+                                            "only checking if blast hits are "
+                                            "the same as the input sequence"
+                                        )
+                                    )
+                                    if hit not in file.split("/")[-1]:
+                                        specific = False
+                                    else:
+                                        if (
+                                            float(scores[0]) == 100
+                                            and int(scores[1]) == totallen
+                                        ):
+                                            mappable = True
                         else:
                             # Use original filtering logic if specificity_by_tm is False
                             if (
@@ -873,6 +1036,7 @@ def getcandidates(
     accession,
     specificity_by_tm,
     totallen,
+    mode=None,
 ):
     """Get the candidates for the probes
 
@@ -883,6 +1047,7 @@ def getcandidates(
         armlength (int): arm length
         accession (list): list of accession numbers
         totallen (int): total length of the probe
+        mode (str): probe chemistry, one of MODES; defaults to config.mode
 
     Returns:
         siteCandidates (list): list of candidates
@@ -890,6 +1055,11 @@ def getcandidates(
     """
     global notmapped
     global funmap
+    if mode is None:
+        mode = config.mode
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    print(f"Checking specificity in {mode} mode (by Tm: {specificity_by_tm})")
     siteCandidates = []
     notMapped = []
     t = dirnames[1].split("TempFolder")[1]
@@ -897,9 +1067,9 @@ def getcandidates(
         for i, sites in enumerate(listSiteChopped):
             funmap.write("%s\n" % headers[i])
 
-            fname = createoutput.blastinfilename(dirnames[1], headers[i])
-
-            import multi_padlock_design.config as config
+            # index must match the one screenseq/parblast use for this design
+            # sequence, otherwise BLAST results are cross-assigned between blocks
+            fname = createoutput.blastinfilename(dirnames[1], headers[i], i)
 
             fastadir = os.path.join(config.BASE_DIR, config.reference_transcriptome)
             with open(
@@ -1044,7 +1214,7 @@ def getcandidates(
                 fblast = fname + "_" + str(j + 1) + "_blast.txt"
                 blast_bw.append(
                     readblastout(
-                        fblast, armlength, variants, totallen, specificity_by_tm
+                        fblast, armlength, variants, totallen, specificity_by_tm, mode
                     )
                 )
 
