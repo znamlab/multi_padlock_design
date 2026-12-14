@@ -52,6 +52,13 @@ gencode_file = os.path.join(BASE_DIR, "gencode", r"gencode.vM38.basic.annotation
 # gencode_file at the comprehensive GTF if you need anything broader than Basic.
 gencode_transcript_tag = "GENCODE_Primary"
 
+# When no variant of a gene carries gencode_transcript_tag, widen the tag for
+# that gene alone (Ensembl_canonical -> GENCODE_Primary -> basic) instead of
+# leaving it with no variants and no probes. 6167 of the 78275 genes in the
+# basic GTF have no GENCODE_Primary transcript, so with fallback disabled they
+# are silently dropped. Either way the outcome is logged per gene.
+gencode_tag_fallback = True
+
 # cds_file = os.path.join(
 #     BASE_DIR, reference_transcriptome, r"Homo_sapiens.GRCh38.release-115.cds.all.fa"
 # )
