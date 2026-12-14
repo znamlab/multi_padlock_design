@@ -1,252 +1,221 @@
-# Barcode construction (`weighted_barcode_script.py`)
+# Barcode construction
 
-This document describes how `weighted_barcode_script.py` (in
-[`multi_padlock_design/barcodes/`](../multi_padlock_design/barcodes/weighted_barcode_script.py),
-backed by the algorithms in
-[`barcodes.py`](../multi_padlock_design/barcodes/barcodes.py)) builds a set of
-mutually-distinguishable 10-base sequencing barcodes, ready to feed into
-[probe construction](snail_construction.md) as a `barcode_csv_path`.
-
-## 1. Background: why barcode distance isn't just Hamming distance
+This document describes how the sequencing barcodes used by
+[probe construction](snail_construction.md) (`barcode_csv_path`) are made.
 
 Each gene in a panel that isn't read out by hybridization gets a **10-base
-barcode** (§5 of [snail_construction.md](snail_construction.md)), decoded one
-base per imaging/sequencing round. For the barcode set to work, every pair of
-barcodes must stay distinguishable even if a few rounds are misread.
+barcode**, decoded one base per imaging round. Every pair of barcodes must
+stay distinguishable even if some rounds are misread. A misread is not
+equally likely for every pair of bases: bases whose dyes fluoresce similarly
+are confused far more often. The pipeline therefore uses the **predicted
+fluorescence** of each base in each round to judge how separable two
+barcodes really are, while still guaranteeing a minimum number of base
+mismatches.
 
-The naive way to guarantee that is a minimum **Hamming distance** — reject
-any two barcodes that differ in too few positions. But a real misread isn't
-equally likely for every pair of bases: two bases whose dyes fluoresce
-similarly are confused far more often than two bases with very different
-signals. So instead of (or in addition to) plain Hamming distance, this
-pipeline can measure distance using each base's **predicted fluorescence**,
-so barcodes are chosen to stay decodable under the failure mode that
-actually happens on the microscope, not just under an abstract edit-distance
-model.
+The code lives in
+[`multi_padlock_design/barcodes/`](../multi_padlock_design/barcodes/):
 
-The output is a codebook (list of barcodes) plus a **prefix-distinct
-subset** — barcodes that are already distinguishable after only the first 7
-of the 10 rounds (see §8).
+| File | Role |
+|---|---|
+| [`weighted_barcode_script.py`](../multi_padlock_design/barcodes/weighted_barcode_script.py) | CLI entry point (`run()`) |
+| [`barcodes.py`](../multi_padlock_design/barcodes/barcodes.py) | Candidate library, distance metrics, selection and refinement algorithms, `panel_dir_to_csv` |
+| [`evaluate_barcode_distances.py`](../multi_padlock_design/barcodes/evaluate_barcode_distances.py) | QC plots for any barcode set |
+| [`barcode_distances.ipynb`](../multi_padlock_design/barcodes/barcode_distances.ipynb) | Derives the fluorescence `.npy` files (one-off) |
+| [`scripts/sweep_weighted_barcodes.sh`](../scripts/sweep_weighted_barcodes.sh) | **The normal way to run it** (SLURM) |
 
-## 2. Quickstart
+## 1. Normal use
+
+```bash
+sbatch scripts/sweep_weighted_barcodes.sh
+```
+
+The script is a SLURM array (`--array=3-4`). Each task runs, from the repo
+root:
 
 ```bash
 python multi_padlock_design/barcodes/weighted_barcode_script.py \
-  --d-global 4 \
-  --method farthest_first_greedy \
-  --metric weighted_hamming
+  --d-global $SLURM_ARRAY_TASK_ID \
+  --d-prefix $((SLURM_ARRAY_TASK_ID - 1)) \
+  --method furthest_first_hamming_threshold \
+  --metric omp \
+  --restarts 40
 ```
 
-This builds its own candidate pool internally (§4) — no input file is
-needed. It writes everything to a fresh directory named
-`10-mer-weighted_panel_{d_global}_{method}_{metric}` inside the current
-working directory (§9). For a batch sweep over several `d_global` values on
-SLURM, see [`scripts/sweep_weighted_barcodes.sh`](../scripts/sweep_weighted_barcodes.sh).
+That is, the standard configuration is:
 
-## 3. Inputs
+- **`--metric omp`**: barcodes are compared by the cosine distance between
+  their full predicted fluorescence traces (§3).
+- **`--method furthest_first_hamming_threshold`**: barcodes are added in
+  "most OMP-distinct first" order, but a barcode is admissible only if it
+  has at least `d_global` **base mismatches** with every barcode already
+  chosen (§4). `d_global` is therefore a Hamming distance (3 or 4), and the
+  OMP distance only decides the order.
 
-| Input | Purpose | Loaded by |
-|---|---|---|
-| `--d-global` (required) | Minimum pairwise distance the final codebook must satisfy | `run()` |
-| `--d-prefix` | Minimum pairwise distance for the 7-base prefix subset (§8); defaults to `d_global - 1` | `run()` / CLI |
-| `--method` | Codebook-construction strategy (§6) | `run()` |
-| `--metric` | Distance metric: `weighted_hamming` (default), `cosine_similarity`, or `omp` (§5) | `run()` |
-| `--restarts` / `--max-passes` / `--subset-restarts` | Randomized-restart counts for selection / refinement / prefix-subset search | `run()` |
-| `barcode_cluster_means_denoised_normalised.npy`, `barcode_cluster_means_denoised.npy` | Predicted per-round, per-base, per-channel fluorescence, shape `(14, 4, 4)` — see §5 | loaded by `run()` depending on `--metric` |
-| Candidate library | Not a file — built fresh every run by `make_constrained_library(10)` (§4) | `run()` |
+Each task writes a directory
+`10-mer-weighted_panel_{d_global}_furthest_first_hamming_threshold_omp/`
+in the repo root (`d_global` is printed as a float, e.g. `4.0`). The current
+production set is
+`10-mer-weighted_panel_4.0_furthest_first_hamming_threshold_omp/`.
 
-Note that `--metric` here only offers the three fluorescence-weighted
-metrics. Plain `"hamming"` (no fluorescence data needed at all) is only
-available through `barcodes.py`'s own generic CLI (§13).
+To change the configuration, edit the `--array` range or the arguments in the
+`.sh` script.
 
-## 4. Candidate library
+## 2. Candidate library
 
-`bar.make_constrained_library(10)` enumerates **all** 4¹⁰ = 1,048,576 10-mers
-over `ACGT` and keeps only those that:
+`make_constrained_library(10)` enumerates all 4¹⁰ = 1,048,576 10-mers and
+keeps those that:
 
-- contain no homopolymer run of 3+ identical bases (no `AAA`, `TTT`, `CCC`,
-  or `GGG`), and
+- contain no homopolymer run of 3 or more (`AAA`, `CCC`, `GGG`, `TTT`), and
 - use at least 3 distinct bases.
 
-No distance constraint is applied yet — that's the job of the selection step
-(§6). This filtered pool (candidates) is rebuilt from scratch on every run;
-it isn't cached to disk.
+It is rebuilt on every run, not cached.
 
-## 5. Distance metrics
+## 3. The OMP distance
 
-All four metrics are dispatched through `bar.get_distance_fns(metric,
-dist_table)`. Three of them need a **distance table** — a `(4, 4,
-n_rounds)` array, indexed with `BASE2INT` (`A=0, C=1, G=2, T=3`), giving the
-distance between every pair of bases at every round — built from the
-fluorescence `.npy` files (each `(14, 4, 4)`: 14 rounds × 4 bases × 4
-channels; only the first `n_rounds=10` are used). The base axis of the raw
-`.npy` files is ordered `["G","T","A","C"]` (`FLUORESCENCE_BASE_ORDER`); the
-table builders re-permute it to `BASE2INT` order internally.
+The fluorescence model is `barcode_cluster_means_denoised.npy`, shape
+`(14, 4, 4)` (rounds × bases × channels; the base axis is ordered
+`G, T, A, C`, see `FLUORESCENCE_BASE_ORDER`). Only the first 10 rounds are
+used. It was derived from the measured `barcode_cluster_means.npy` in
+`barcode_distances.ipynb` by fitting an exponential decay per channel and
+base, which removes round-to-round noise but keeps the signal decay.
 
-| `--metric` | What it measures | dist_table builder | Fluorescence file | Cost model |
-|---|---|---|---|---|
-| `hamming` *(not exposed on this CLI, see §13)* | Plain 0/1 mismatch count | — | — | Pure sequence distance, ignores optics entirely |
-| `weighted_hamming` | Per-round **Euclidean distance** between two bases' *normalised* fluorescence, summed over rounds | `base_pair_distance_table` | `..._denoised_normalised.npy` | Good general default; distinguishes bases by their per-round channel mixture and relative brightness |
-| `cosine_similarity` | Per-round `1 - cosine similarity` between two bases' fluorescence **directions** (magnitude ignored), summed over rounds | `base_pair_cosine_distance_table` | `..._denoised.npy` | Cares only about which channel(s) a base lights up in per round, not how bright |
-| `omp` | `1 - cosine similarity` between two barcodes' **full** concatenated (10-round × 4-channel) fluorescence trace, computed in one shot rather than round-by-round | `base_pair_omp_dot_table` | `..._denoised.npy` | The only metric sensitive to fluorescence *decay across rounds*; most faithful to how a real spectral-unmixing basecaller would separate two barcodes, but most expensive |
+For two barcodes, the OMP distance is
 
-`weighted_hamming` and `cosine_similarity` are computed by the exact same
-per-position summation (`weighted_hamming_vectorized`); they differ only in
-which table is passed in. `omp` is structurally different — it reconstructs
-a single cosine similarity over the whole 40-dimensional trace from
-per-round dot products, so it can't be read off as a simple sum of
-per-position distances.
-
-The three fluorescence `.npy` files are derived (not generated by any
-script here) in
-[`barcode_distances.ipynb`](../multi_padlock_design/barcodes/barcode_distances.ipynb):
-raw measured fluorescence → denoised (exponential-decay fit per
-channel/base, to remove round-to-round noise while keeping decay) →
-denoised-and-normalised (each base's per-round fluorescence rescaled to sum
-to 1 across channels, discarding absolute brightness).
-
-## 6. Selection strategies (`--method`)
-
-Every method starts from the same constrained candidate pool (§4) and runs
-with randomized restarts in parallel (one worker per restart, via
-`multiprocessing`), keeping the largest resulting codebook.
-
-| `--method` | Candidate order | Accept / stop rule |
-|---|---|---|
-| `min_distance_greedy` | Random shuffle, fixed per restart | Accept a candidate if its distance (under `--metric`) to *every* already-chosen barcode is `>= d_global` |
-| `farthest_first_greedy` | Always the remaining candidate with the largest minimum distance (under `--metric`) to the chosen set so far | Same `>= d_global` rule, but stop the whole traversal once that maximum-of-minimums drops below `d_global` — tends to spread the set out more evenly than a random shuffle |
-| `furthest_first_hamming_threshold` | Same farthest-first traversal as above, ordered by `--metric` | Stop based on the candidate's minimum **plain Hamming** distance to the chosen set, not its `--metric` distance — keeps `d_global` interpretable as "at least this many base mismatches" even when `--metric` is e.g. `omp`, whose distances live on an unrelated 0-1 scale |
-| `hillclimb` | N/A — uses a different pipeline entirely (below) | N/A |
-
-`min_distance_greedy` and `farthest_first_greedy` (and
-`furthest_first_hamming_threshold`) all funnel into
-`bar.parallel_selection_with_refinement`, which builds an initial set per
-restart with the chosen method and then immediately refines it (§7) in the
-same worker.
-
-`hillclimb` is a different, older two-stage pipeline:
-`bar.parallel_greedy` first builds an ordered-greedy panel (like
-`min_distance_greedy`, but without refinement), which is written to disk as
-an intermediate file (§9), and *then* `bar.local_improve_simple_fast` (§7)
-hill-climbs on top of it.
-
-**`furthest_first_hamming_threshold` incorporation log.** Because this
-method's traversal order and its stopping condition use two different
-distance notions, `run()` also writes a `selection_order_*.csv` (§9) —
-one row per barcode in the order it was added, with the `--metric` distance
-to its nearest already-chosen neighbour at the moment it was added. This is
-purely diagnostic; it only covers the initial farthest-first traversal, not
-the refinement pass that follows.
-
-## 7. Refinement
-
-Two different local-search refiners exist, used by different methods:
-
-- **`local_improvement_fast`** (used by `min_distance_greedy` /
-  `farthest_first_greedy` / `furthest_first_hamming_threshold`, via
-  `parallel_selection_with_refinement`): for up to `--max-passes` full
-  sweeps over the *entire remaining candidate pool*, insert any candidate
-  with zero distance conflicts, or perform a 1-for-1 swap if it conflicts
-  with exactly one chosen barcode and removing that one restores `>= d_global`
-  everywhere. Stops early if a whole pass makes no change.
-- **`local_improve_simple_fast`** (used by `hillclimb`): a much longer,
-  randomized loop (thousands of `--restarts`-independent iterations, not
-  bounded passes) that proposes one brand-new random 10-mer per iteration
-  and accepts an insertion/swap only if it improves a combined score
-  (codebook size, optionally plus the prefix-subset size — see §8). This is
-  the same routine used by [`snail_construction.md`](snail_construction.md)'s
-  sibling scripts for pure-Hamming barcode sets.
-
-## 8. Prefix subset & `is_7mer`
-
-`bar.maximize_prefix_subset` finds the largest subset of the codebook whose
-**first 7 bases** are still pairwise `>= d_prefix` apart, using
-randomized-restart greedy selection restricted to that prefix. Barcodes in
-this subset are flagged `is_7mer=True` downstream (§10) — they're
-distinguishable after only 7 of the 10 imaging rounds, so imaging for those
-genes can stop early, while the remaining, `is_7mer=False` barcodes need the
-full 10 rounds to resolve. `d_prefix` defaults to `d_global - 1`, since fewer
-positions naturally can't support as large a minimum distance.
-
-## 9. Outputs
-
-`run()` creates `10-mer-weighted_panel_{d_global}_{method}_{metric}/` in the
-current directory and writes:
-
-| File | Written by | When |
-|---|---|---|
-| `{N}_dglobal{d_global}_10bp_barcodes.txt` | `parallel_greedy`'s intermediate panel | `hillclimb` only |
-| `panel_size_progress_seed{seed}.txt` | `local_improve_simple_fast`'s progress log | `hillclimb` only |
-| `selection_order_{method}_{metric}.csv` | incorporation-order log (§6), columns `order, barcode, {metric}_distance_to_nearest_neighbour` | `furthest_first_hamming_threshold` only |
-| `{N}_dglobal{d_global}_10bp_barcodes_improved.txt` | final codebook (`index,barcode` per line) | always |
-| `{N}_subset_prefix7_dprefix{d_prefix}.txt` | final prefix-distinct subset (§8) | always |
-
-## 10. Turning the output into a `snailmaker`-ready CSV
-
-[snail_construction.md §2](snail_construction.md#2-inputs)'s
-`barcode_csv_path` expects a CSV with columns `barcode, is_7mer, gene,
-panel`, sorted with preferred (7-mer) barcodes first — `get_barcodes` just
-takes the first N rows whose `gene` is still blank.
-
-`bar.panel_dir_to_csv(panel_dir)` builds exactly that CSV from a
-`10-mer-weighted_panel_*` output directory: it reads the one
-`*barcodes_improved.txt` and one `*subset_prefix*.txt` file it expects to
-find there, puts the prefix subset first with `is_7mer=True`, the rest of
-the codebook after with `is_7mer=False`, and leaves `gene`/`panel` blank for
-you to fill in. It writes `{panel_dir}/{panel_dir.name}.csv` by default.
-This isn't wrapped in its own CLI — run it from a shell or short script,
-e.g.:
-
-```python
-from multi_padlock_design.barcodes.barcodes import panel_dir_to_csv
-panel_dir_to_csv("10-mer-weighted_panel_4_farthest_first_greedy_weighted_hamming")
+```
+1 - cosine_similarity(trace_a, trace_b)
 ```
 
-## 11. Evaluating a barcode set
+where each trace is the barcode's predicted signal concatenated over all
+10 rounds × 4 channels (40 values). Because it uses the full trace, it is
+sensitive to the decay of brightness across rounds and is the closest proxy
+for how a spectral-unmixing basecaller would separate the two barcodes.
+Distances lie on a 0–1 scale (in practice roughly 0.1–0.3 between
+nearest neighbours), not a count of mismatches.
 
-[`evaluate_barcode_distances.py`](../multi_padlock_design/barcodes/evaluate_barcode_distances.py)
-is a standalone QC script — it takes any barcode list (a CSV with a
-`barcode` column, or one of this pipeline's `index,barcode` txt outputs),
-computes the full pairwise distance matrix under *all four* metrics, and
-saves `{name}_barcode_evaluation.png`: for each metric, a histogram of
-pairwise distances and of each barcode's nearest-neighbour ("weakest link")
-distance, plus a sequence logo (base frequency per round) for the set.
-Useful for sanity-checking a codebook before committing to it, or comparing
-two runs with different `--method`/`--metric` choices.
+`base_pair_omp_dot_table` precomputes per-round, per-base-pair dot products
+and squared norms, so `omp_vectorized` can compute one barcode against the
+whole candidate pool without materialising traces.
+
+## 4. Selection: `furthest_first_hamming_threshold`
+
+`parallel_selection_with_refinement` runs `--restarts` independent restarts
+in parallel (one process per restart, using `SLURM_CPUS_PER_TASK`) and keeps
+the largest result. Each restart (`_worker_selection_refine`):
+
+1. **Farthest-first traversal** (`furthest_first_hamming_threshold`).
+   Start from a random candidate. At each step, consider only the remaining
+   candidates whose minimum Hamming distance to the chosen set is still at least
+   `d_global`. Among those, add the one with the largest minimum OMP distance
+   to the chosen set. Stop when no candidate is Hamming-feasible. The
+   OMP distance each barcode had when it was added is recorded.
+2. **Refinement** (`local_improvement_fast`, up to `--max-passes` sweeps
+   over the whole pool, **using plain Hamming distance**): insert any
+   candidate with no conflicts, or swap it in when it conflicts with exactly
+   one chosen barcode and the swap keeps every pair at least `d_global` apart.
+   This grows the set but ignores OMP. Refinement-added barcodes are
+   appended to the end of the codebook.
+
+Consequently the **early barcodes of the traversal are the most
+OMP-distinct**, and that ordering is what downstream selection relies on
+(§6).
+
+## 5. Outputs
+
+| File | Contents |
+|---|---|
+| `selection_order_furthest_first_hamming_threshold_omp.csv` | The traversal from step 1 of the best restart, in order: `order, barcode, omp_distance_to_nearest_neighbour` (OMP distance to the nearest already-chosen barcode at the moment it was added; blank for the seed). Does **not** include barcodes added by refinement. |
+| `{N}_dglobal{d}_10bp_barcodes_improved.txt` | Final codebook after refinement (`index,barcode`) |
+| `{N}_subset_prefix7_dprefix{d_prefix}.txt` | Prefix-distinct subset (see caveat below) |
+
+For the production run: 1503 barcodes in the traversal, 1713 after
+refinement.
+
+**Prefix-subset caveat.** `maximize_prefix_subset` looks for barcodes whose
+first 7 bases are pairwise at least `d_prefix` apart **under `--metric`**. With
+`omp`, distances never reach `d_prefix = d_global - 1` (≥ 2), so the subset
+contains a single barcode and no barcode gets `is_7mer=True`. Treat this
+file as meaningless for OMP runs.
+
+## 6. From output to the probe-design CSV
+
+The CSV that probe design currently uses is the traversal file with extra
+columns added **by hand, outside this repository's code**, documented in
+`selection_order_furthest_first_hamming_threshold_omp_README.txt` in the
+output directory:
+
+| Column | Meaning |
+|---|---|
+| `omp_distance_during_selection` | The selection-time OMP distance (renamed from the script's column) |
+| `omp_distance_to_nearest_neighbour` | Nearest-neighbour OMP distance recomputed over all 1503 barcodes |
+| `is_omp_far` | That distance is at least 0.26 (no barcodes qualify) |
+| `omp_distance_to_nearest_neighbour_subset`, `is_omp_far_subset` | Restrict to barcodes whose selection-time distance is greater than 0.26 (plus the seed): 315 barcodes. Recompute nearest-neighbour distance within that subset; `is_omp_far_subset` is True when it's at least 0.26. |
+| `gene`, `panel` | Blank, for assignment |
+| `is_7mer` | All False (see §5 caveat) |
+
+0.26 is an analysis choice, not a pipeline parameter.
+
+In [`makesnails.py`](../multi_padlock_design/snail_probes/makesnails.py),
+`snailmaker(..., barcode_type='hamming_threshold_omp')` (the default) makes
+`get_barcodes` keep only `is_omp_far_subset == True` rows and take the
+first N with a blank `gene`, in file (traversal) order. The
+`omp_distance_to_nearest_neighbour_subset` and `is_omp_far_subset` values
+are carried into the panel's `assigned_barcodes.csv`.
+
+> **Reproducibility gap:** the step that produces these extra columns is not
+> in the codebase. To regenerate the CSV from a new run you must re-implement
+> it from the README description (pairwise OMP distances are available via
+> `evaluate_barcode_distances.pairwise_omp_distances`).
+
+For non-OMP runs, `barcodes.panel_dir_to_csv(panel_dir)` builds a CSV with
+columns `barcode, is_7mer, gene, panel` from the `*_improved.txt` and
+`*_subset_prefix*.txt` files (prefix subset first, `is_7mer=True`). Use it
+with `barcode_type=None`.
+
+## 7. Checking a barcode set
 
 ```bash
 python multi_padlock_design/barcodes/evaluate_barcode_distances.py \
-  10-mer-weighted_panel_4_farthest_first_greedy_weighted_hamming/*_barcodes_improved.txt
+  10-mer-weighted_panel_4.0_furthest_first_hamming_threshold_omp/*_barcodes_improved.txt
 ```
 
-## 12. Full CLI reference
+The script accepts a CSV with a `barcode` column or an `index,barcode` txt.
+It writes `{name}_barcode_evaluation.png`, which has, for each of `hamming`,
+`weighted_hamming`, `cosine_similarity` and `omp`, histograms of all pairwise
+distances and of each barcode's nearest-neighbour distance, plus a sequence
+logo.
+
+## 8. Other options (not the normal path)
+
+`weighted_barcode_script.py` exposes more choices than the `.sh` script uses:
 
 ```
---d-global FLOAT          required. Minimum pairwise distance for the codebook.
---d-prefix FLOAT          default: d_global - 1.
---method {farthest_first_greedy, min_distance_greedy,
-          furthest_first_hamming_threshold, hillclimb}
-                           default: farthest_first_greedy.
---metric {weighted_hamming, cosine_similarity, omp}
-                           default: weighted_hamming.
---restarts INT             default: 20.
---max-passes INT           default: 3. (farthest_first_greedy/min_distance_greedy/
-                           furthest_first_hamming_threshold only)
---subset-restarts INT      default: 8.
+--d-global FLOAT        required. Minimum pairwise distance.
+--d-prefix FLOAT        default d_global - 1.
+--method                farthest_first_greedy (CLI default) | min_distance_greedy |
+                        furthest_first_hamming_threshold | hillclimb
+--metric                weighted_hamming (CLI default) | cosine_similarity | omp
+--restarts INT          default 20.
+--max-passes INT        default 3.
+--subset-restarts INT   default 8.
 ```
 
-## 13. Related / legacy tools
+Note that the CLI defaults are *not* the normal configuration; always pass
+`--method` and `--metric` explicitly, or use the `.sh` script.
 
-- `barcodes.py` also has its own generic CLI (`python -m
-  multi_padlock_design.barcodes.barcodes --input ...`), which is
-  **hamming-only** (no fluorescence weighting) and takes an arbitrary
-  pre-built barcode list via `--input` instead of building its own
-  candidate pool. Use it if you already have a candidate list and just want
-  plain-Hamming selection/refinement.
-- `barcode_script.py` is a stale prototype (imports a module name that no
-  longer matches `barcodes.py`) — not usable as-is, safe to ignore.
-- `padlock_identifiers.py` and the `use_padlock_identifiers` /
-  `padlock_identifier_*` settings in
-  [`config.py`](../multi_padlock_design/config.py) are a **different**
-  feature — short per-*padlock* (not per-gene) identifiers — and aren't part
-  of this pipeline.
+- **Metrics.** `weighted_hamming` sums, over rounds, the Euclidean distance
+  between two bases' normalised fluorescence
+  (`barcode_cluster_means_denoised_normalised.npy`, via
+  `base_pair_distance_table`). `cosine_similarity` sums per-round
+  `1 - cosine` between bases (`base_pair_cosine_distance_table`). Both are
+  per-position sums, so `d_global` is on their own scale.
+- **`min_distance_greedy` / `farthest_first_greedy`** threshold on
+  `--metric` itself rather than on Hamming distance. Refinement then uses
+  the same metric.
+- **`hillclimb`**: `parallel_greedy` (shuffled greedy), then the randomized
+  `local_improve_simple_fast`. Writes an extra intermediate
+  `{N}_dglobal{d}_10bp_barcodes.txt` and `panel_size_progress_seed*.txt`.
+
+`padlock_identifiers.py` (and the `padlock_identifier_*` settings in
+[`config.py`](../multi_padlock_design/config.py)) is a separate feature,
+short per-padlock identifiers, and reuses `multi_restart_greedy` from
+`barcodes.py`. It isn't part of this pipeline.
