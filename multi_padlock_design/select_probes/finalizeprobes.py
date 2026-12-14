@@ -7,6 +7,7 @@ import os
 import random
 import re
 import warnings
+from collections import Counter
 from difflib import SequenceMatcher
 
 import pandas as pd
@@ -256,6 +257,58 @@ def cds_coordinates(transcript_ids, cds_file=None, cdna_file=None):
     return coords
 
 
+HOMOPOLYMER_REASON = "contains 4-base homopolymer in padlock (AAAA/CCCC/GGGG/TTTT)"
+DOWNSELECTED_REASON = "downselected to n per region"
+
+
+def has_homopolymer(probe):
+    """Whether a probe contains a run of four identical bases."""
+    return any(base * 4 in probe for base in "ACGT")
+
+
+def low_complexity_reason(target):
+    """Why a target is too low in complexity to use, or None if it is fine.
+
+    A target is rejected for a run of five identical bases, for a 10-nt window
+    (stepping by 5) made of at most two different bases, or when its most
+    frequent doublet (read in steps of 2) occurs at least four times and is a
+    non-homopolymer doublet repeated four times in a row.
+    """
+    if any(base * 5 in target for base in "ACGT"):
+        return ">=5 identical base run in target"
+    if any(len(set(window)) <= 2 for window in chopseq(target, 10, 5)):
+        return "low complexity in 10-mer window (<=2 unique bases)"
+    counts = Counter(chopseq(target, 2, 2))
+    top = max(counts.values(), default=0)
+    if top >= 4 and any(
+        count == top
+        and doublet not in ("AA", "CC", "GG", "TT")
+        and doublet * 4 in target
+        for doublet, count in counts.items()
+    ):
+        return "repeated non-homopolymer doublet x4 in target"
+    return None
+
+
+def pick_candidates(indices, tier, n, rng=random):
+    """Choose up to n candidates, best tier first and at random within a tier.
+
+    Args:
+        indices (list): positions of the candidates to choose among.
+        tier (list): per-position grade, lower is better; None is never chosen.
+        n (int): maximum number to choose.
+        rng: source of randomness with a ``shuffle`` method.
+
+    Returns:
+        list: the chosen positions.
+    """
+    pool = [c for c in indices if tier[c] is not None]
+    rng.shuffle(pool)
+    # the sort is stable, so the shuffled order survives within each tier
+    pool.sort(key=lambda c: tier[c])
+    return pool[:n]
+
+
 def selectprobes(n, finals, headers, armlength, outpars):
     """Prioritize probes with no homopolymer sequences and
     choose randomly n candidates per region
@@ -497,142 +550,31 @@ def selectprobes(n, finals, headers, armlength, outpars):
         region_to_indices = {}
         for index, region in enumerate(filtered_regions[i]):
             region_key = tuple(region) if isinstance(region, list) else region
-            if region_key not in region_to_indices:
-                region_to_indices[region_key] = []
-            region_to_indices[region_key].append(index)
+            region_to_indices.setdefault(region_key, []).append(index)
 
+        # Grade every candidate once: 0 = clean, 1 = 4-base homopolymer in the
+        # padlock, None = low-complexity target (never selected).
+        complexity = [low_complexity_reason(target) for target in targets[i]]
+        homopolymer = [has_homopolymer(probe) for probe in probes[i]]
+        tier = [
+            None if reason else int(homo)
+            for reason, homo in zip(complexity, homopolymer)
+        ]
+
+        # Choose within each region, then rebuild the lists once. Nothing is
+        # removed while regions are still being processed: deleting per region
+        # shifted the positions that later regions had recorded, so they
+        # selected among the wrong candidates.
+        keep = set()
         for region, indices in region_to_indices.items():
-            # Guard against stale indices
-            indices = [c for c in indices if c < len(probes[i])]
-            if not indices:
-                continue
-
-            # probes with homopolymers
-            wAAAA = [c for c in indices if "AAAA" in probes[i][c]]
-            wCCCC = [c for c in indices if "CCCC" in probes[i][c]]
-            wGGGG = [c for c in indices if "GGGG" in probes[i][c]]
-            wTTTT = [c for c in indices if "TTTT" in probes[i][c]]
-            wHomo = set(wAAAA + wCCCC + wGGGG + wTTTT)
-
-            # without homopolymers
-            noHomo = list(set(indices) - wHomo)
-
-            # Track per-candidate reasons for potential dropping
-            reasons_map = {c: [] for c in indices}
-            for c in wHomo:
-                reasons_map[c].append(
-                    "contains 4-base homopolymer in padlock (AAAA/CCCC/GGGG/TTTT)"
-                )
-
-            # enough base complexity (do not consider low complexity at all)
-            complexbase = []
-            simplebase = []
-            for c in indices:
-                target = targets[i][c]
-                # remove any target has longer than 5 stretch of the same base
-                if (
-                    "GGGGG" in target
-                    or "AAAAA" in target
-                    or "CCCCC" in target
-                    or "TTTTT" in target
-                ):
-                    simplebase.append(c)
-                    reasons_map[c].append(">=5 identical base run in target")
-                else:
-                    # Chop the target sequence into
-                    # substrings of length 10 with a step of 5
-                    substring = chopseq(target, 10, 5)
-
-                    # Count the number of unique bases in each substring
-                    nbase = [len(set(j)) for j in substring]
-
-                    # If any substring has only 1 or 2 unique bases,
-                    #  it is considered simple
-                    if 1 in nbase or 2 in nbase:
-                        simplebase.append(c)
-                        reasons_map[c].append(
-                            "low complexity in 10-mer window (<=2 unique bases)"
-                        )
-                    else:
-                        # Chop the target sequence into substrings
-                        # of length 2 with a step of 2
-                        substring = chopseq(target, 2, 2)
-
-                        # Get the unique substrings
-                        unique_substring = list(set(substring))
-
-                        # Count the occurrence of each unique substring
-                        ndoublets = [substring.count(i) for i in unique_substring]
-
-                        # If the most common substring appears less than 4 times,
-                        # it is considered complex
-                        if max(ndoublets) < 4:
-                            complexbase.append(c)
-                        else:
-                            # Get the indices of the most common substrings
-                            idx = [
-                                j
-                                for j, tmp in enumerate(ndoublets)
-                                if ndoublets[j] == max(ndoublets)
-                            ]
-
-                            # Assume the sequence is not simple
-                            simple = False
-
-                            # If any of the most common substrings is not a homopolymer
-                            # and appears 4 times consecutively in the target,
-                            # it is considered simple
-                            for j in idx:
-                                if (
-                                    unique_substring[j] not in ["AA", "CC", "GG", "TT"]
-                                    and unique_substring[j] * 4 in target
-                                ):
-                                    simple = True
-                                    break
-
-                            # If the sequence is simple, add it to the simple base list
-                            if simple:
-                                simplebase.append(c)
-                                reasons_map[c].append(
-                                    "repeated non-homopolymer doublet x4 in target"
-                                )
-                            else:
-                                # Otherwise, add it to the complex base list
-                                complexbase.append(c)
-
-            # probes ranking
-            primary_targets = list(set(noHomo) & set(complexbase))
-            secondary_targets = list(wHomo & set(complexbase))
-
-            # prioritize sequence without homopolymers and no repeated substrings
-            random_pruned = set()
-            if len(primary_targets) > n:
-                pruned = random.sample(primary_targets, len(primary_targets) - n)
-                random_pruned = set(pruned)
-                deletei = pruned + list(wHomo | set(simplebase))
-            elif len(primary_targets) + len(secondary_targets) > n:
-                pruned = random.sample(
-                    secondary_targets, len(secondary_targets) - n + len(primary_targets)
-                )
-                random_pruned = set(pruned)
-                deletei = pruned + simplebase
-            else:
-                deletei = (
-                    simplebase  # if still not enough, get rid of low-complexity ones
-                )
-
-            # Log per-probe drop reasons before deleting
-            seen = set()
-            deletei.sort(reverse=True)
-            for j in deletei:
-                if j in seen or j >= len(probes[i]):
+            chosen = set(pick_candidates(indices, tier, n))
+            keep |= chosen
+            for j in indices:
+                if j in chosen:
                     continue
-                seen.add(j)
-                reasons = list(reasons_map.get(j, []))
-                if j in random_pruned:
-                    reasons.append("downselected to n per region")
-                if not reasons:
-                    reasons = ["unspecified"]
+                reasons = [HOMOPOLYMER_REASON] if homopolymer[j] else []
+                # a usable candidate that was not chosen lost out to the n limit
+                reasons.append(complexity[j] or DOWNSELECTED_REASON)
                 for r in reasons:
                     drops[r] = drops.get(r, 0) + 1
                 createoutput.logmessage(
@@ -641,11 +583,13 @@ def selectprobes(n, finals, headers, armlength, outpars):
                     f"reason={'; '.join(reasons)}; pos={targetpos[i][j]}; "
                     f"Tm={Tm[i][j]}; probe={probes[i][j]}",
                 )
-                del targets[i][j]
-                del Tm[i][j]
-                del targetpos[i][j]
-                del probes[i][j]
-                del filtered_regions[i][j]
+
+        keep = sorted(keep)
+        probes[i] = [probes[i][j] for j in keep]
+        Tm[i] = [Tm[i][j] for j in keep]
+        targetpos[i] = [targetpos[i][j] for j in keep]
+        targets[i] = [targets[i][j] for j in keep]
+        filtered_regions[i] = [filtered_regions[i][j] for j in keep]
 
         createoutput.logmessage(
             outpars,
