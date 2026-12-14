@@ -87,6 +87,16 @@ specificity_by_tm = True
 #                  so a hit is a risk only if both oligos could bind at once.
 mode = "BARseq"
 
+# --- BARseq specificity model ---------------------------------------------
+# Minimum melting temperature (deg C) of each padlock arm on an off-target
+# BLAST hit for that hit to count against a target. A hit is a risk only if
+# its ligation junction is clean (no gap or mismatch within 3 nt) AND both arms
+# reach this Tm; raise it to tolerate weaker off-target binding, lower it to be
+# stricter. The Tm is the DNA/DNA duplex of the arm with the hit, mismatches
+# included, under the conditions in blast/readblast.calc_tm_NN. Only used when
+# specificity_by_tm is True.
+barseq_tm_cutoff = 37.0
+
 # --- STARBARseq (SNAIL) arm geometry --------------------------------------
 # The padlock and the primer bind adjacent stretches of the target, separated
 # by a deliberately unpaired gap. snail_probes.makesnails.assemble_probes reads

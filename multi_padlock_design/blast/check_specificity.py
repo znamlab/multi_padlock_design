@@ -156,7 +156,7 @@ def hit_is_dangerous(
 
 def check_specificity(
     probes_csv, out_csv=None, limit=None, keep_tmp=False,
-    mode="BARseq", arm_len=None, padlock_len=None, tm_cutoff=37.0,
+    mode="BARseq", arm_len=None, padlock_len=None, tm_cutoff=None,
     tm_cutoff_primer=None,
 ):
     """
@@ -171,6 +171,15 @@ def check_specificity(
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    # Cutoffs left unset come from config, the same values probe design uses.
+    # An explicit tm_cutoff with no tm_cutoff_primer applies to both SNAIL arms.
+    if tm_cutoff is None:
+        if mode == "BARseq":
+            tm_cutoff = config.barseq_tm_cutoff
+        else:
+            tm_cutoff = config.snail_tm_cutoff_padlock
+            if tm_cutoff_primer is None:
+                tm_cutoff_primer = config.snail_tm_cutoff_primer
 
     probes_csv = Path(probes_csv)
     probes_df = pd.read_csv(probes_csv)
@@ -188,7 +197,14 @@ def check_specificity(
         out_csv = probes_csv.parent / f"specificity_{mode.lower()}{suffix}.csv"
     out_csv = Path(out_csv)
 
-    print(f"Mode: {mode} (tm_cutoff={tm_cutoff})")
+    if mode == "BARseq":
+        print(f"Mode: {mode} (tm_cutoff={tm_cutoff})")
+    else:
+        primer = tm_cutoff if tm_cutoff_primer is None else tm_cutoff_primer
+        print(
+            f"Mode: {mode} (padlock tm_cutoff={tm_cutoff}, "
+            f"primer tm_cutoff={primer})"
+        )
     print(f"Building transcript->gene map from {config.cdna_file}")
     transcript_to_gene = build_transcript_to_gene(config.cdna_file)
 
@@ -356,14 +372,17 @@ def main():
         "leaving a 1-base gap, matching makesnails.assemble_probes (default: 22).",
     )
     ap.add_argument(
-        "--tm-cutoff", type=float, default=37.0,
+        "--tm-cutoff", type=float, default=None,
         help="Minimum predicted duplex Tm in deg C for an arm to be considered "
-        "stable enough to bind (default: 37).",
+        "stable enough to bind (default: config.barseq_tm_cutoff = "
+        f"{config.barseq_tm_cutoff} in BARseq mode, config.snail_tm_cutoff_padlock "
+        f"= {config.snail_tm_cutoff_padlock} in STARBARseq mode).",
     )
     ap.add_argument(
         "--tm-cutoff-primer", type=float, default=None,
-        help="STARBARseq mode only: separate cutoff for the (shorter) primer "
-        "arm (default: same as --tm-cutoff).",
+        help="STARBARseq mode only: separate cutoff for the primer arm "
+        "(default: same as --tm-cutoff if that is given, otherwise "
+        f"config.snail_tm_cutoff_primer = {config.snail_tm_cutoff_primer}).",
     )
     args = ap.parse_args()
 

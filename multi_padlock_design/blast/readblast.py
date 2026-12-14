@@ -850,8 +850,12 @@ def readblastout(
                                     calc_tm_NN(seq=query_right)
                                 else:
                                     tm_right = None
-                                # If both arms have Tm > 37, it's a valid probe
-                                dangerous = not ((tm_left < 37) or (tm_right < 37))
+                                # The hit is a risk only if both arms reach
+                                # config.barseq_tm_cutoff
+                                tm_cutoff = config.barseq_tm_cutoff
+                                dangerous = not (
+                                    (tm_left < tm_cutoff) or (tm_right < tm_cutoff)
+                                )
                             if not dangerous:
                                 print("Invalid probe")
                             else:

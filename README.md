@@ -78,7 +78,7 @@ These parameters can be specified at run time if running locally, or can be set 
 
 ## Specificity Criteria
 A target sequence is considered sufficiently specific only if no sequence in the reference database exceeds:
-- A melting temperature of 37C for both the left **and** right padlock arm regions (assumed to be necessary for a ligation event to occur)
+- A melting temperature of 37C for both the left **and** right padlock arm regions (assumed to be necessary for a ligation event to occur). The cutoff is `barseq_tm_cutoff` in `multi_padlock_design/config.py`.
 - No gaps or mismatches within 3bp of the ligation site.
 
 ## Transcript Blacklist
