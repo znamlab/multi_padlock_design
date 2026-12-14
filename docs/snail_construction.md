@@ -4,6 +4,11 @@ This document describes how `snailmaker` (in [`lib/makesnails.py`](../lib/makesn
 turns a set of BLAST-verified candidate targets into a full panel of SNAIL
 (padlock + primer) probes, ready to order.
 
+> **Before designing candidates for a SNAIL panel**, set `mode = "STARBARseq"` in
+> [`config.py`](../multi_padlock_design/config.py). The default is `"BARseq"`, which
+> produces 40-nt targets screened for ligated padlocks; `snailmaker` expects the
+> `config.snail_target_len`-nt targets that STARBARseq mode produces.
+
 ## 1. Background: what a SNAIL probe pair is
 
 Each gene in the panel is detected by 1-4 independent **padlock/primer pairs**

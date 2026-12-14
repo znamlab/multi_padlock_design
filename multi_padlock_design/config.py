@@ -85,7 +85,7 @@ specificity_by_tm = True
 #   "STARBARseq" - SNAIL/STARmap padlock + primer. Two DNA oligos hybridizing
 #                  independently to an RNA target, no ligation on the target,
 #                  so a hit is a risk only if both oligos could bind at once.
-mode = "STARBARseq"
+mode = "BARseq"
 
 # --- STARBARseq (SNAIL) arm geometry --------------------------------------
 # The padlock and the primer bind adjacent stretches of the target, separated
@@ -172,5 +172,8 @@ probe_design_defaults = {
 #    BASE_DIR, "olfr_annotations", "olfr_consensus_cds_3utr_annotations.csv"
 # )
 
-#variants to blacklist for probe design
-blacklist_variant_path = "/nemo/lab/znamenskiyp/home/shared/projects/colasa_MOs_panel/panels/MOs_v5_1/blacklisted_variants.yaml"
+# Variants to blacklist for probe design: a YAML file mapping gene symbol to the
+# transcript ids to leave out of that gene's design sequence (see README,
+# "Transcript Blacklist"). Off by default; uncomment and point it at your
+# panel's file to use one.
+# blacklist_variant_path = "/nemo/lab/znamenskiyp/home/shared/projects/colasa_MOs_panel/panels/MOs_v5_1/blacklisted_variants.yaml"

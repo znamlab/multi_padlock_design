@@ -51,6 +51,7 @@ If you want to select a different version of your refseq/ensembl database or use
 ## Configuration
 - Update `multi_padlock_design/config.py` with the paths to the downloaded mRNA sequence files.
 - Set the maximum number of parallel threads for multiple sequence alignment (MSA) and BLAST searches in `config.py`.
+- Set the probe chemistry with `mode` in `config.py`. The default, `"BARseq"`, designs ligated padlocks (40-nt targets). Set `mode = "STARBARseq"` before designing targets for SNAIL (padlock + primer) probes; this switches the target length, the Tm screen and the off-target model.
 - You should also select your reference transcriptome of choice. Ensembl is required if you want to design probes against non CDS regions and blast all probes against these regions for off-target searching.
 
 ## Supported Input Files
