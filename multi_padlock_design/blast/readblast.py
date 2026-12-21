@@ -474,7 +474,8 @@ def calc_tm_NN(
     """
     if cseq is None:
         cseq = seq
-    gc_percent = (seq.count("G") + seq.count("C")) / len(seq)
+    # chem_correction expects a percentage, not a fraction
+    gc_percent = 100 * (seq.count("G") + seq.count("C")) / len(seq)
     # Calculate the molar concentration of formamide from volume / volume percent
     fmd = (fmd * 10 * 1.13) / 45.04  # v/v * 10 * density / molar mass
     # Use Blake 96 formamide correction method
