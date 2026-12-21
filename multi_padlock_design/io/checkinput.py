@@ -365,35 +365,44 @@ def getdesigninput():
         # find genes in the database
         hits = retrieveseq.querygenes(genes, species)
 
-        # if any gene is not found in the RefSeq acronym list, try to translate
-        nohit = [i for i in range(len(genes)) if len(hits[i]) == 0]
+        # ensembl hits come with a mask per gene, and synonyms were already tried
+        ensembl = config.reference_transcriptome == "ensembl"
+        found = hits[0] if ensembl else hits
+        nohit = [i for i in range(len(genes)) if len(found[i]) == 0]
         if len(nohit):
-            # try to convert gene acronyms using Ensembl dictionary
-            translated_id = get_gene_synonyms(
-                species, genes[0]
-            )  # pending me changing the csv generating code TODO
-            if translated_id is not None:
-                print(f"Converted {genes} to {translated_id}")
-                genes[0] = translated_id
-                hits = retrieveseq.querygenes([translated_id], species)
-                with open(
-                    os.path.join(outdir, "0.AcronymNotFound_" + t + ".txt"), "w"
-                ) as f:
-                    f.write(
-                        "Some gene acronyms were converted using "
-                        "Ensembl synonym dictionary \n"
+            with open(
+                os.path.join(outdir, "0.AcronymNotFound_" + t + ".txt"), "w"
+            ) as f:
+                for i in nohit[::-1]:
+                    # try to convert gene acronyms using Ensembl dictionary
+                    translated_id = (
+                        None if ensembl else get_gene_synonyms(species, genes[i])
                     )
-                    f.write("%s -> %s\n" % (genes[0], f"{translated_id}"))
-                    f.write("Please make sure these are the intended genes.\n\n")
-            else:
-                with open(
-                    os.path.join(outdir, "0.AcronymNotFound_" + t + ".txt"), "w"
-                ) as f:
-                    for i in nohit[::-1]:
+                    newhit = (
+                        retrieveseq.querygenes([translated_id], species)[0]
+                        if translated_id is not None
+                        else []
+                    )
+                    if len(newhit):
+                        f.write(
+                            "%s -> %s (Ensembl synonym, please make sure this is "
+                            "the intended gene)\n" % (genes[i], translated_id)
+                        )
+                        genes[i] = translated_id
+                        hits[i] = newhit
+                    else:
                         f.write("%s\n" % genes[i])
+                        print(f"WARNING {genes[i]}: not found in the database")
                         del genes[i]  # remove genes that are not found
                         del linkers[i]
-                        del hits[i]
+                        del found[i]
+                        if ensembl:
+                            del hits[1][i]
+            if not genes:
+                raise ValueError(
+                    "None of the requested genes are in the database, see "
+                    f"0.AcronymNotFound_{t}.txt"
+                )
 
         # find sequences (MSA included if multiple variants)
         headers, basepos, sequences, msa, nocommon, variants = retrieveseq.findseq(
