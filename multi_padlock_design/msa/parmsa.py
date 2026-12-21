@@ -84,8 +84,8 @@ def readmsa(alnfile):
             alnindex_start = -1
             alnindex_end = -1
 
-    # the last item
-    if alnindex_end > 0:
+    # the last item, held to the same minimum length
+    if alnindex_end > 0 and (alnindex_end - alnindex_start) >= 20:
         aligned.append([alnindex_start, alnindex_end])
     # remove the last item if the same as the second last one
     if len(aligned) > 1 and aligned[-1] == aligned[-2]:
