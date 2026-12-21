@@ -1262,12 +1262,9 @@ def getcandidates(
                     idxPairStart = np.array([0])
                     idxPairEnd = np.array([len(sitespecific) - 1])
                 else:
-                    if idxspecific[0] == 0:
-                        idxPairStart = np.append(
-                            idxspecific[0], np.add(idxPairStart, 1)
-                        )
-                    else:
-                        idxPairStart = np.add(idxPairStart, 1)
+                    # the first region always starts at the first specific site,
+                    # whether or not the first screened window was specific
+                    idxPairStart = np.append(0, np.add(idxPairStart, 1))
 
                     idxPairEnd = np.zeros(len(idxPairStart), dtype=int)
                     for j in range(len(idxPairStart) - 1):
