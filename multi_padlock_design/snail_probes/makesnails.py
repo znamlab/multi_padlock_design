@@ -359,7 +359,7 @@ def read_candidates(targetsdir, panel_name, probefile = "3.AllSpecificTargets_*.
     if all_dfs:
         big_df = pd.concat(all_dfs, ignore_index=True)
     else:
-        big_df = pd.DataFrame()  # Return empty DataFrame if no data
+        big_df = pd.DataFrame(columns=['acronym', 'target', 'gene'])  # no data
     
     big_df = big_df[big_df['acronym'].notna() & (big_df['acronym'] != '')]
 
@@ -548,7 +548,17 @@ class snailmaker():
         self.barcode_csv_path = barcode_csv_path
         self.barcode_type = barcode_type
         self.figures = []
-        self.dropped_genes = []
+        # genes read_candidates found nothing for, so summary.txt lists them too
+        self.dropped_genes = sorted(
+            {d.name for d in (Path(targetsdir) / panel_name).iterdir() if d.is_dir()}
+            - set(self.big_df['gene']))
+        if self.big_df.empty:
+            raise ValueError(f"No candidate targets in {Path(targetsdir) / panel_name}")
+        lengths = set(self.big_df['target'].str.len())
+        if lengths != {config.snail_target_len}:
+            raise ValueError(
+                f"SNAIL targets must be {config.snail_target_len} nt "
+                f"(config.snail_target_len), found {sorted(lengths)}")
         self.outdir = Path(outdir) / panel_name
         self.outdir.mkdir(parents=True, exist_ok=True)
         self.panel_name = panel_name

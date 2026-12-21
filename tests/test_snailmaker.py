@@ -122,3 +122,30 @@ def test_each_gene_gets_one_barcode_and_distinct_umis(probes):
     assert padlocks.groupby("gene")["barcode"].nunique().eq(1).all()
     assert padlocks["barcode"].nunique() == len(GENES)
     assert padlocks.groupby("gene")["UMI"].nunique().eq(4).all()
+
+
+def _maker(root):
+    return makesnails.snailmaker(
+        root / "targets",
+        root / "out",
+        "panel",
+        root / "barcodes.csv",
+        plot_report=False,
+    )
+
+
+def test_gene_without_candidates_is_reported_as_dropped(panel):
+    root, _ = panel
+    (root / "targets" / "panel" / "GeneC").mkdir()
+    maker = _maker(root)
+    maker.main()
+    assert maker.dropped_genes == ["GeneC"]
+    summary = (root / "out" / "panel" / "summary.txt").read_text()
+    assert "DROPPED GENES: GeneC" in summary
+
+
+def test_targets_of_another_length_are_refused(panel, monkeypatch):
+    root, _ = panel
+    monkeypatch.setattr(config, "snail_target_len", config.snail_target_len + 6)
+    with pytest.raises(ValueError, match="SNAIL targets must be 52 nt"):
+        _maker(root)
