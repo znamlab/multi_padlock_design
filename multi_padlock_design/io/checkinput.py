@@ -292,6 +292,11 @@ def getdesigninput():
                 # Strip leading '>' (if present) and the suffix after the first dot
                 return h[1:].split(".", 1)[0]
 
+            # own variants of each input sequence, so that one sequence's
+            # variants never excuse a hit of another
+            variants_matching_sequence = [
+                [variant_id_from_header(Headers[i]) for i in hit] for hit in hits[0]
+            ]
             for hit in hits[0]:
                 if len(hit) == 1:
                     # FIX: append the whole variant id (not characters of the string)
@@ -305,7 +310,6 @@ def getdesigninput():
 
             # One entry per input header, as in original
             linkers = [[] for _ in headers]
-            variants_matching_sequence = variants
 
             print(f"Variants: {variants}")
     # else:

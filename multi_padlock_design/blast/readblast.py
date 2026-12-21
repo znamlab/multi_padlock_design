@@ -737,6 +737,13 @@ def fill_gaps(query, subject):
     return "".join(filled_query), "".join(filled_subject)
 
 
+def flatten_variants(variants):
+    """All variant ids in a string, a list of ids, or a list of such lists."""
+    if isinstance(variants, str):
+        return [variants]
+    return [v for item in variants for v in flatten_variants(item)]
+
+
 def readblastout(
     file, armlength, variants, totallen, specificity_by_tm=False, mode="BARseq"
 ):
@@ -869,16 +876,10 @@ def readblastout(
                                     if config.reference_transcriptome == "ensembl":
                                         # Strip version suffixes for comparison
                                         hit_core = hit.split(".")[0]
-                                        if isinstance(
-                                            variants[0], list
-                                        ):  # multiple variants
-                                            variant_cores = [
-                                                v.split(".")[0] for v in variants[0]
-                                            ]
-                                        elif isinstance(
-                                            variants[0], str
-                                        ):  # one variant
-                                            variant_cores = [variants[0].split(".")[0]]
+                                        variant_cores = [
+                                            v.split(".")[0]
+                                            for v in flatten_variants(variants)
+                                        ]
                                     else:
                                         # no version number on refseq
                                         # so just compare directly
@@ -1210,7 +1211,12 @@ def getcandidates(
                 print("Variants:", variants)
             else:
                 print("No match found for the gene_name.")
-                variants = accession
+                # one entry per design sequence, or shared by all of them
+                variants = (
+                    accession[i]
+                    if len(accession) == len(listSiteChopped)
+                    else accession
+                )
 
             notmapped = []
             blast_bw = []
