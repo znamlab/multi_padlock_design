@@ -11,6 +11,7 @@ import multi_padlock_design.config as config
 from multi_padlock_design.io import createoutput
 
 Processes = []
+Failed = []
 NextProcess = 0
 sites = 0
 fname = str()
@@ -62,6 +63,8 @@ def runningblast():
         if (
             Processes[p].poll() is not None
         ):  # if the process hasn't finished will return None
+            if Processes[p].returncode != 0:
+                Failed.append(Processes[p].returncode)
             del Processes[p]
     while (len(Processes) < config.max_MSA_processes) and (
         NextProcess < len(sites)
@@ -89,6 +92,7 @@ def continueblast(listSiteChopped, headers, dirname, designpars):
     elif designpars[0] == "human":
         species = 1
 
+    Failed.clear()
     print("Starting blast..")
     for i, sites in tqdm(enumerate(listSiteChopped)):
         print(headers[i])
@@ -100,4 +104,10 @@ def continueblast(listSiteChopped, headers, dirname, designpars):
         runningblast()  # start the max processes running
         while len(Processes) > 0:  # still going on
             runningblast()
+        # without this a failed search reads as "no hits, not specific"
+        if Failed:
+            raise RuntimeError(
+                f"{len(Failed)} blastn searches failed for {headers[i]} "
+                f"(exit codes {sorted(set(Failed))})"
+            )
     print("Blast finished!")

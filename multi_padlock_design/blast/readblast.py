@@ -474,7 +474,8 @@ def calc_tm_NN(
     """
     if cseq is None:
         cseq = seq
-    gc_percent = (seq.count("G") + seq.count("C")) / len(seq)
+    # chem_correction expects a percentage, not a fraction
+    gc_percent = 100 * (seq.count("G") + seq.count("C")) / len(seq)
     # Calculate the molar concentration of formamide from volume / volume percent
     fmd = (fmd * 10 * 1.13) / 45.04  # v/v * 10 * density / molar mass
     # Use Blake 96 formamide correction method
@@ -737,6 +738,13 @@ def fill_gaps(query, subject):
     return "".join(filled_query), "".join(filled_subject)
 
 
+def flatten_variants(variants):
+    """All variant ids in a string, a list of ids, or a list of such lists."""
+    if isinstance(variants, str):
+        return [variants]
+    return [v for item in variants for v in flatten_variants(item)]
+
+
 def readblastout(
     file, armlength, variants, totallen, specificity_by_tm=False, mode="BARseq"
 ):
@@ -869,16 +877,10 @@ def readblastout(
                                     if config.reference_transcriptome == "ensembl":
                                         # Strip version suffixes for comparison
                                         hit_core = hit.split(".")[0]
-                                        if isinstance(
-                                            variants[0], list
-                                        ):  # multiple variants
-                                            variant_cores = [
-                                                v.split(".")[0] for v in variants[0]
-                                            ]
-                                        elif isinstance(
-                                            variants[0], str
-                                        ):  # one variant
-                                            variant_cores = [variants[0].split(".")[0]]
+                                        variant_cores = [
+                                            v.split(".")[0]
+                                            for v in flatten_variants(variants)
+                                        ]
                                     else:
                                         # no version number on refseq
                                         # so just compare directly
@@ -1210,7 +1212,12 @@ def getcandidates(
                 print("Variants:", variants)
             else:
                 print("No match found for the gene_name.")
-                variants = accession
+                # one entry per design sequence, or shared by all of them
+                variants = (
+                    accession[i]
+                    if len(accession) == len(listSiteChopped)
+                    else accession
+                )
 
             notmapped = []
             blast_bw = []
@@ -1262,12 +1269,9 @@ def getcandidates(
                     idxPairStart = np.array([0])
                     idxPairEnd = np.array([len(sitespecific) - 1])
                 else:
-                    if idxspecific[0] == 0:
-                        idxPairStart = np.append(
-                            idxspecific[0], np.add(idxPairStart, 1)
-                        )
-                    else:
-                        idxPairStart = np.add(idxPairStart, 1)
+                    # the first region always starts at the first specific site,
+                    # whether or not the first screened window was specific
+                    idxPairStart = np.append(0, np.add(idxPairStart, 1))
 
                     idxPairEnd = np.zeros(len(idxPairStart), dtype=int)
                     for j in range(len(idxPairStart) - 1):
